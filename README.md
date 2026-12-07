@@ -139,8 +139,8 @@ follow.
   `fs.inotify.max_user_watches`; when it runs out, `status` says so in
   `watch_error`.
 - Only the process that owns the index watches home. It appends what it
-  hears to `events` in the data dir, and every other process sharing the
-  index reads that instead, with one watch.
+  hears to `fsearch-events` in the data dir, and every other process
+  sharing the index reads that instead, with one watch.
 - Nothing replays what changed while it was stopped, or outside home, so
   a start rechecks every folder and file against the saved index (0.7 s
   for 3M entries) and relists what differs.

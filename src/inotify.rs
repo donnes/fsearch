@@ -134,15 +134,12 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], owner
 }
 
 fn watch_roots(since: u64, replay: bool, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedFd, stop: Arc<OwnedFd>) {
-    let dir = Path::new(OsStr::from_bytes(ours));
-    let mut journal = Journal::create(dir, since, false).map_err(|e| log(format!("journal: {e}; followers won't hear changes"))).ok();
     let roots = ROOTS.get().cloned().unwrap_or_default();
     let mut w = Watches {
         fd,
         dirs: HashMap::new(),
         wds: BTreeMap::new(),
         churn: LazyDirs::build(roots.first().map_or(b"/".as_slice(), Vec::as_slice), false),
-        ours: ours.to_vec(),
     };
     *ERROR.lock().unwrap() = None;
     let t = std::time::Instant::now();
@@ -152,12 +149,13 @@ fn watch_roots(since: u64, replay: bool, tx: Sender<Vec<Event>>, stream: u32, ou
     if !roots.is_empty() {
         log(format!("watching {} folders in {:.2?}", w.dirs.len(), t.elapsed()));
     }
+    let start = if replay { next_id() } else { since };
+    let journal = Journal::create(Path::new(OsStr::from_bytes(ours)), start, false)
+        .map_err(|e| log(format!("journal: {e}; followers won't hear changes")))
+        .ok();
     let mut first = Vec::new();
     if replay {
         first.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
-        if let Some(j) = &mut journal {
-            j.append(&first);
-        }
     }
     first.push(Event { path: b"/".to_vec(), flags: HISTORY_DONE, id: next_id(), stream });
     let _ = tx.send(first);
@@ -167,14 +165,19 @@ fn watch_roots(since: u64, replay: bool, tx: Sender<Vec<Event>>, stream: u32, ou
 /// Follow the owner's journal in `ours` from `since`: what it holds past
 /// `since` first, then what the owner appends.
 fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedFd, stop: Arc<OwnedFd>) {
-    *ERROR.lock().unwrap() = None;
     let dir = Path::new(OsStr::from_bytes(ours));
-    if let Ok(c) = CString::new(ours) {
-        unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), libc::IN_CREATE | libc::IN_MODIFY | libc::IN_MOVED_TO | libc::IN_ONLYDIR) };
-    }
-    let mut t = Tail { path: dir.join(JOURNAL), file: None, part: Vec::new() };
+    let watched = CString::new(ours).is_ok_and(|c| {
+        let mask = libc::IN_CREATE | libc::IN_MODIFY | libc::IN_MOVED_TO | libc::IN_ONLYDIR;
+        unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c.as_ptr(), mask) >= 0 }
+    });
+    *ERROR.lock().unwrap() = (!watched).then(|| {
+        let e = format!("inotify: can't watch {} ({}); changes arrive once a second", dir.display(), std::io::Error::last_os_error());
+        log(&e);
+        e
+    });
+    let mut t = Tail { path: dir.join(JOURNAL), file: None, part: Vec::new(), last: since };
     let mut first = Vec::new();
-    if t.reopen().is_none_or(|h| h.start > since) {
+    if t.reopen(since, stream, &mut first).unwrap_or(true) {
         first.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
     }
     t.read(since, stream, &mut first);
@@ -189,7 +192,7 @@ fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedF
                     libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
                 ];
-                if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                if unsafe { libc::poll(fds.as_mut_ptr(), 2, if watched { -1 } else { 1000 }) } < 0 {
                     if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                         continue;
                     }
@@ -199,12 +202,7 @@ fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedF
                     return;
                 }
                 while unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len() * 8) } > 0 {}
-                let mut batch = Vec::new();
-                t.read(since, stream, &mut batch);
-                if t.reopen().is_some_and(|h| !h.continues) {
-                    batch.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
-                }
-                t.read(since, stream, &mut batch);
+                let batch = t.next(since, stream);
                 if !batch.is_empty() && tx.send(batch).is_err() {
                     return;
                 }
@@ -214,9 +212,10 @@ fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedF
 }
 
 /// The journal's name in the data dir, and the name it is written under
-/// before it replaces the last one.
-const JOURNAL: &str = "events";
-const JOURNAL_TMP: &str = "events.tmp";
+/// before it replaces the last one. Owners skip both in every folder they
+/// watch, since one may watch another's data dir.
+const JOURNAL: &str = "fsearch-events";
+const JOURNAL_TMP: &str = "fsearch-events.tmp";
 const MAGIC: &[u8; 4] = b"FSJ1";
 /// Magic, start id (u64), continues (u8).
 const HEADER: usize = 13;
@@ -231,6 +230,9 @@ struct Journal {
     file: File,
     len: u64,
     last: u64,
+    /// A write failed, so the next append starts a journal that doesn't
+    /// continue this one.
+    broken: bool,
 }
 
 /// A journal's header: it holds every event after `start`, and follows
@@ -246,12 +248,15 @@ impl Journal {
         std::fs::write(&tmp, [MAGIC.as_slice(), &start.to_le_bytes(), &[continues as u8]].concat())?;
         let file = File::options().append(true).open(&tmp)?;
         std::fs::rename(&tmp, dir.join(JOURNAL))?;
-        Ok(Journal { dir: dir.to_path_buf(), file, len: HEADER as u64, last: start })
+        Ok(Journal { dir: dir.to_path_buf(), file, len: HEADER as u64, last: start, broken: false })
     }
 
     /// Append `batch` in one write, so a follower never reads half of
     /// one batch's records.
     fn append(&mut self, batch: &[Event]) {
+        if self.broken {
+            self.replace(false);
+        }
         let mut out = Vec::new();
         for e in batch {
             out.extend_from_slice(&e.id.to_le_bytes());
@@ -260,18 +265,23 @@ impl Journal {
             out.extend_from_slice(&e.path);
             self.last = self.last.max(e.id);
         }
+        if self.broken {
+            return;
+        }
         if let Err(e) = self.file.write_all(&out) {
             log(format!("journal: {e}"));
+            self.broken = true;
+            return;
         }
         self.len += out.len() as u64;
         if self.len > JOURNAL_CAP {
-            self.rotate();
+            self.replace(true);
         }
     }
 
-    /// Start a new journal that continues this one.
-    fn rotate(&mut self) {
-        match Journal::create(&self.dir, self.last, true) {
+    /// Start a new journal from the last event, which `continues` this one.
+    fn replace(&mut self, continues: bool) {
+        match Journal::create(&self.dir, self.last, continues) {
             Ok(j) => *self = j,
             Err(e) => log(format!("journal: {e}")),
         }
@@ -284,12 +294,16 @@ struct Tail {
     file: Option<File>,
     /// Read past the last whole record.
     part: Vec<u8>,
+    /// The id the follower has read up to: the last record's, or the
+    /// journal's start.
+    last: u64,
 }
 
 impl Tail {
-    /// Open the journal at `path` if it isn't the one open: its header,
-    /// or None if it is the same one (or there is none).
-    fn reopen(&mut self) -> Option<Header> {
+    /// Switch to the journal at `path` if it replaced the one open, once
+    /// the rest of the old one is read into `out`: whether the new one
+    /// leaves a gap to relist across, or None if there was no switch.
+    fn reopen(&mut self, since: u64, stream: u32, out: &mut Vec<Event>) -> Option<bool> {
         let ino = |m: std::fs::Metadata| (m.dev(), m.ino());
         let now = std::fs::metadata(&self.path).ok().map(ino);
         if now.is_none() || now == self.file.as_ref().and_then(|f| f.metadata().ok()).map(ino) {
@@ -298,9 +312,24 @@ impl Tail {
         let mut f = File::open(&self.path).ok()?;
         let mut h = [0u8; HEADER];
         f.read_exact(&mut h).ok().filter(|()| h.starts_with(MAGIC))?;
+        let h = Header { start: u64::from_le_bytes(h[4..12].try_into().unwrap()), continues: h[12] != 0 };
+        self.read(since, stream, out);
+        let gap = h.start > self.last || (self.file.is_some() && !h.continues);
         self.file = Some(f);
         self.part.clear();
-        Some(Header { start: u64::from_le_bytes(h[4..12].try_into().unwrap()), continues: h[12] != 0 })
+        self.last = h.start;
+        Some(gap)
+    }
+
+    /// What the owner journaled since the last call, past `since`, with a
+    /// relist where the journal was replaced across a gap.
+    fn next(&mut self, since: u64, stream: u32) -> Vec<Event> {
+        let mut batch = Vec::new();
+        if self.reopen(since, stream, &mut batch) == Some(true) {
+            batch.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
+        }
+        self.read(since, stream, &mut batch);
+        batch
     }
 
     /// The records appended since the last read, those past `since` into
@@ -314,6 +343,7 @@ impl Tail {
             let flags = u32::from_le_bytes(rec[8..12].try_into().unwrap());
             let len = u32::from_le_bytes(rec[12..16].try_into().unwrap()) as usize;
             let Some(path) = self.part.get(p + 16..p + 16 + len) else { break };
+            self.last = self.last.max(id);
             if id > since {
                 LAST.fetch_max(id, Ordering::SeqCst);
                 out.push(Event { path: path.to_vec(), flags, id, stream });
@@ -333,8 +363,6 @@ struct Watches {
     wds: BTreeMap<Vec<u8>, i32>,
     /// The churn folders: the default lazy set, whatever LAZY says.
     churn: LazyDirs,
-    /// The data dir, where the journal's own writes go unreported.
-    ours: Vec<u8>,
 }
 
 /// A folder tree being watched (see `visit`).
@@ -441,7 +469,7 @@ impl Watches {
             return;
         }
         let Some((dir, sealed)) = self.dirs.get(&wd).cloned() else { return };
-        if dir == self.ours && (name == JOURNAL.as_bytes() || name == JOURNAL_TMP.as_bytes()) {
+        if name == JOURNAL.as_bytes() || name == JOURNAL_TMP.as_bytes() {
             return;
         }
         if mask & libc::IN_ISDIR != 0 && !sealed && !name.is_empty() {
@@ -645,7 +673,7 @@ mod tests {
         let (_s, rx, scanned) = first(100);
         assert!(!scanned);
         j.append(&[ev(b"/x/b", 102)]);
-        j.rotate();
+        j.replace(true);
         j.append(&[ev(b"/x/c", 103)]);
         let got = until(&rx, &[(b"/x/b", 0), (b"/x/c", 0)]);
         assert!(got.contains_key(b"/x/b".as_slice()) && got.contains_key(b"/x/c".as_slice()));
@@ -655,6 +683,86 @@ mod tests {
         let got = until(&rx, &[(b"/", MUST_SCAN_SUBDIRS), (b"/x/d", 0)]);
         let _ = std::fs::remove_dir_all(&root);
         assert!(relists(&got) && got.contains_key(b"/x/d".as_slice()), "a new owner's journal didn't make a follower relist");
+    }
+
+    /// A follower reads the end of a journal replaced since it last looked,
+    /// and relists when a whole journal went by in between.
+    #[test]
+    fn followers_finish_a_replaced_journal() {
+        let root = scratch("journal-replaced", &[]);
+        let ev = |path: &[u8], id| Event { path: path.to_vec(), flags: 0, id, stream: 0 };
+        let mut j = Journal::create(&root, 100, false).unwrap();
+        let mut t = Tail { path: root.join(JOURNAL), file: None, part: Vec::new(), last: 100 };
+        assert!(t.next(100, 0).is_empty());
+        j.append(&[ev(b"/x/a", 101)]);
+        j.replace(true);
+        let paths = |b: Vec<Event>| b.into_iter().map(|e| e.path).collect::<Vec<_>>();
+        assert_eq!(paths(t.next(100, 0)), [b"/x/a"], "a batch appended just before a rotation was lost");
+        j.append(&[ev(b"/x/b", 102)]);
+        j.replace(true);
+        j.append(&[ev(b"/x/c", 103)]);
+        j.replace(true);
+        let got = t.next(100, 0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(got[0].path, b"/x/b");
+        assert!(got.iter().any(|e| e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0), "a follower that missed a journal didn't relist");
+    }
+
+    /// A failed append doesn't leave followers believing the journal is
+    /// whole: the next append starts a fresh one, which they relist from.
+    #[test]
+    fn a_broken_journal_makes_followers_relist() {
+        let root = scratch("journal-broken", &[]);
+        let ev = |path: &[u8], id| Event { path: path.to_vec(), flags: 0, id, stream: 0 };
+        let mut j = Journal::create(&root, 100, false).unwrap();
+        let mut t = Tail { path: root.join(JOURNAL), file: None, part: Vec::new(), last: 100 };
+        j.append(&[ev(b"/x/a", 101)]);
+        assert_eq!(t.next(100, 0).len(), 1);
+        j.file = File::open(root.join(JOURNAL)).unwrap();
+        j.append(&[ev(b"/x/b", 102)]);
+        j.append(&[ev(b"/x/c", 103)]);
+        let got = t.next(100, 0);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.iter().any(|e| e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0), "a lost batch didn't make followers relist");
+        assert!(got.iter().any(|e| e.path == b"/x/c"), "the journal didn't resume after a failed append");
+    }
+
+    /// An owner whose tree holds another owner's data dir doesn't hear that
+    /// one's journal: two such owners would journal each other forever.
+    #[test]
+    fn owners_skip_each_others_journals() {
+        let root = scratch("two-owners", &["b/d", "c"]);
+        let r = root.as_os_str().as_encoded_bytes();
+        let p = |s: &str| [r, b"/", s.as_bytes()].concat();
+        let (atx, arx) = std::sync::mpsc::channel();
+        let _a = watch(0, atx, 5, r, true);
+        arx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (btx, brx) = std::sync::mpsc::channel();
+        let _b = watch(0, btx, 6, &p("b"), true);
+        brx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::write(root.join("b/d/x"), "x").unwrap();
+        assert!(until(&brx, &[(&p("b/d"), 0)]).contains_key(&p("b/d")));
+        std::fs::write(root.join("c/y"), "x").unwrap();
+        let got = until(&arx, &[(&p("b/d"), 0), (&p("c"), 0)]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.contains_key(&p("c")));
+        assert!(!got.contains_key(&p("b")), "an owner heard another owner's journal");
+    }
+
+    /// A follower that can't watch the data dir still reads the journal.
+    #[test]
+    fn followers_read_an_unwatched_journal() {
+        let root = scratch("journal-unwatched", &[]);
+        let dir = root.join("data");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _s = watch(100, tx, 4, dir.as_os_str().as_encoded_bytes(), false);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let mut j = Journal::create(&dir, 100, false).unwrap();
+        j.append(&[Event { path: b"/x/a".to_vec(), flags: 0, id: 101, stream: 0 }]);
+        let got = until(&rx, &[(b"/x/a", 0)]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.contains_key(b"/x/a".as_slice()), "a follower without its watch never read the journal");
     }
 
     /// Ids grow, even within one nanosecond's reading of the clock.

@@ -1271,6 +1271,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some(w) = pace.wait(Instant::now()) {
             wait = wait.min(w);
         }
+        if !shared.owner() {
+            wait = wait.min(FOLLOW_EVERY);
+        }
         // Wake when the compaction quiet window closes while enough is
         // pending, when a deferred relist's cooldown ends (now, if it
         // already has), and when the earliest lazy unit is due.
