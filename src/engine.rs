@@ -1042,7 +1042,14 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         let g = shared.live.read().unwrap();
         let live = g.as_ref().unwrap();
         let from = live.synced_at.saturating_sub(SYNC_MARGIN);
-        (from, live.changed_dirs(from))
+        #[cfg(target_os = "macos")]
+        let dirs = live.changed_dirs(from);
+        // A write in place changes a file's size and date but not its
+        // folder's, and with no history to say which files it touched,
+        // every file is checked.
+        #[cfg(target_os = "linux")]
+        let dirs = live.stale_dirs(from);
+        (from, dirs)
     };
     dirs.extend(shared.content.read().unwrap().changed_dirs(from));
     dirs.sort();
