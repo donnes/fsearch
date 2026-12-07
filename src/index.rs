@@ -229,34 +229,79 @@ fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// A packed name's text (see `PACKED`), zeros after it to 64 bytes.
-fn unpack(p: &[u8]) -> Name<'static> {
-    let mut v = Vec::with_capacity(2 * p.len() + 64);
+const HEX_LOWER: [[u8; 2]; 256] = {
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [LOWER[i >> 4], LOWER[i & 15]];
+        i += 1;
+    }
+    t
+};
+const HEX_UPPER: [[u8; 2]; 256] = {
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [UPPER[i >> 4], UPPER[i & 15]];
+        i += 1;
+    }
+    t
+};
+
+fn unpack_into(p: &[u8], v: &mut Vec<u8>) -> usize {
+    v.clear();
     let mut i = 0;
     while i < p.len() {
         let h = p[i] as usize;
         i += 1;
-        let (k, digits, uuid) = match h {
+        let (k, table, uuid) = match h {
             0..=0x7F => {
                 v.extend_from_slice(&p[i..i + h]);
                 i += h;
                 continue;
             }
-            0x80..=0xBF => (h - 0x7F, LOWER, false),
-            0xC0..=0xFD => (h - 0xBF, UPPER, false),
-            _ => (32, if h == 0xFE { LOWER } else { UPPER }, true),
+            0x80..=0xBF => (h - 0x7F, &HEX_LOWER, false),
+            0xC0..=0xFD => (h - 0xBF, &HEX_UPPER, false),
+            _ => (32, if h == 0xFE { &HEX_LOWER } else { &HEX_UPPER }, true),
         };
-        for j in 0..k {
-            if uuid && matches!(j, 8 | 12 | 16 | 20) {
-                v.push(b'-');
+        if uuid {
+            let b = &p[i..i + 16];
+            let mut out = [0u8; 36];
+            let mut dst = 0;
+            for j in 0..16 {
+                if matches!(j, 4 | 6 | 8 | 10) {
+                    out[dst] = b'-';
+                    dst += 1;
+                }
+                let pair = table[b[j] as usize];
+                out[dst] = pair[0];
+                out[dst + 1] = pair[1];
+                dst += 2;
             }
-            let b = p[i + j / 2];
-            v.push(digits[(if j % 2 == 0 { b >> 4 } else { b & 15 }) as usize]);
+            v.extend_from_slice(&out);
+            i += 16;
+            continue;
+        }
+        let pairs = k / 2;
+        v.reserve(k);
+        for &b in &p[i..i + pairs] {
+            v.extend_from_slice(&table[b as usize]);
+        }
+        if k & 1 != 0 {
+            v.push(table[p[i + pairs] as usize][0]);
         }
         i += k.div_ceil(2);
     }
     let n = v.len();
-    v.resize(n.max(64), 0);
+    if n < 64 {
+        v.resize(64, 0);
+    }
+    n
+}
+
+fn unpack(p: &[u8]) -> Name<'static> {
+    let mut v = Vec::with_capacity(2 * p.len() + 64);
+    let n = unpack_into(p, &mut v);
     Name::Unpacked(v, n)
 }
 
@@ -517,6 +562,19 @@ impl Index {
         }
         let at = self.off[Sec::Names as usize] + a;
         Name::Raw(s, &self.map[at..])
+    }
+
+    #[inline]
+    pub fn uname_into<'a>(&'a self, id: u32, buf: &'a mut Vec<u8>) -> (&'a [u8], Option<&'a [u8; 64]>) {
+        let (a, b) = self.name_span(id);
+        let s = &self.names()[a..b];
+        if s.first() != Some(&PACKED) {
+            let at = self.off[Sec::Names as usize] + a;
+            let wide = (s.len() <= 64).then(|| self.map[at..].get(..64)?.try_into().ok()).flatten();
+            return (s, wide);
+        }
+        let n = unpack_into(&s[1..], buf);
+        (&buf[..n], (n <= 64).then(|| buf[..64].try_into().unwrap()))
     }
 
     #[inline]
