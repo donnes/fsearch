@@ -1121,6 +1121,8 @@ impl Index {
         put_runs_par(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
         put(&mut m[at(Sec::DirPrior)], as_bytes(&prior));
         drop((dir_entry, dir_start, dir_len, end, dir_parent, shapes));
+        // Each name's entries best location prior first (then ascending): a
+        // search visiting them can stop at the first that cannot make it.
         // Counting sort already grouped `ne` by `ent_name` (ascending `e`):
         // only sort slices with more than one entry and varying `prior`.
         let mut slices: Vec<(usize, usize, &mut [u32])> = Vec::new();

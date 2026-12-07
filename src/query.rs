@@ -167,6 +167,8 @@ impl<'a> TokenBits<'a> {
     fn new(idx: &'a Index, t: &Token) -> TokenBits<'a> {
         let class = |b: u8| char_bit(b).trailing_zeros() as usize;
         let pair = |c: usize| [idx.bitmap(BM_FIRST + c), idx.bitmap(BM_SECOND + c)];
+        // The classes, and the classes the token has twice (which a name
+        // needs twice too), rarest first.
         let twice = crate::index::doubled(&t.text);
         let mut classes: Vec<(u32, [&[u64]; 2], bool, bool)> = (0..CLASSES)
             .filter(|&c| t.mask & (1 << c) != 0)
@@ -1675,7 +1677,10 @@ fn deep_typo_score(name: &[u8], wide: Wide, spaced: bool, q: &[u8], k: u32) -> O
         }
     };
     let starts = (1u64 << off) | if spaced { f.places(b' ') << 1 } else { 0 };
+    // The fewest edits from any word start, then the earliest start. Most
+    // names fail whatever the edits touch: digits are told apart after.
     let best = |editable: u64| {
+        // The set bits only: a long name would take 64 tests.
         let mut b = starts;
         let words = std::iter::from_fn(|| {
             let s = b.trailing_zeros() as usize;
@@ -2432,6 +2437,8 @@ impl Searcher<'_> {
         let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
         let scoped = within.is_some();
         let within = |w: usize| within.map_or(!0, |s| s.bits[w]);
+        // Name k, given its word's `TokenBits::word`: its hit and the bound
+        // on its entries.
         let score = |k: u32, (_, clean, typo): (u64, u64, u64), re: Option<&regex::bytes::Regex>, nbuf: &mut Vec<u8>| -> Option<Cand> {
             let (w, i) = (k as usize / 64, k % 64);
             let (name, wide) = idx.uname_into(k, nbuf);
@@ -2454,8 +2461,13 @@ impl Searcher<'_> {
         // the token's first byte, plus its key.
         let (m, t0) = (t.text.len() as i32, t.text[0]);
         let base = 24 * m + 8 - if class(t0) == Class::Delim { 16 } else { 0 } - rec_slack;
-        let base_key = base + if t.deep { 20 } else { 0 };
+        // A typo match (`deep_typo_score`): 24 per char + 2, plus its key
+        // and, if its stem can be the corrected token, the stem's length
+        // bonus (80 / 3 at most). A name that may match both ways takes the
+        // higher bound, and so do the names `base_key` bounds.
         let typo_base = 24 * m + 2 - rec_slack;
+        let base_key = if t.edits > 0 { base.max(typo_base + if t.deep { 80 / 3 } else { 0 }) } else { base };
+        // A stem match's length penalty is the stem's, not the name's.
         let cheap = |x: crate::index::NameInfo| {
             base + x.key as i32
                 + match x.head == t0 {
@@ -2473,9 +2485,14 @@ impl Searcher<'_> {
             };
             typo_base + x.key as i32 + stem_adj
         };
-        let bound_of = |x: crate::index::NameInfo, clean_bit: bool| if clean_bit { cheap(x) } else { cheap_typo(x) };
+        let bound_of = |x: crate::index::NameInfo, (clean, typo): (bool, bool)| match (clean, typo) {
+            (true, true) => cheap(x).max(cheap_typo(x)),
+            (true, false) => cheap(x),
+            (false, _) => cheap_typo(x),
+        };
         let entries = |k: u32| idx.ents(k);
         let (dir_prior, de, dp, en) = (idx.dir_prior(), idx.dir_entries(), idx.dir_parents(), idx.ent_names());
+        // Whether a folder on the path to dir `d` has a negated token's name.
         let negated = |d: u32, cache: &mut HashMap<u32, bool, crate::index::Fx>| {
             let mut chain = Vec::new();
             let mut k = d;
@@ -2495,6 +2512,9 @@ impl Searcher<'_> {
             }
             out
         };
+        // The entries of `names` that beat `floor` (a `key`). A name's run
+        // stops once `limit` of its entries are in: that many at most count
+        // as work.
         let visit = |names: &mut [Cand], floor: u64| {
             if names.is_empty() {
                 return Vec::new();
@@ -2522,6 +2542,7 @@ impl Searcher<'_> {
                                 continue;
                             }
                             let p = idx.parent(e as usize);
+                            // Entries come best prior first: the rest cannot make it either.
                             if entry_key(c.score as i32 + dir_prior[p as usize] as i32 + tw, e, true) <= top.floor {
                                 break;
                             }
@@ -2581,7 +2602,7 @@ impl Searcher<'_> {
         // Score them best bin first, a batch at a time, until no name left
         // can beat the limit-th entry found. With `complete` false `parts`
         // holds only some of them, the rest bounded by `cover + 29` over
-        // base: unless that settles the search, how far it got.
+        // base_key: unless that settles the search, how far it got.
         let run = |parts: Vec<Part>, complete: bool, r: Run, tb_cache: Option<&[(u64, u64, u64)]>| -> Result<Option<Vec<Hit>>, Run> {
             let word = |w: usize| tb_cache.map_or_else(|| tb.word(w), |c| c[w]);
             let Run { mut hits, mut floor, mut fkey, mut top, mut want, mut listed } = r;
@@ -2589,11 +2610,16 @@ impl Searcher<'_> {
             for (_, h) in &parts {
                 hist.iter_mut().zip(h).for_each(|(a, &b)| *a += b as usize);
             }
+            // Names that cannot start with the token get no placement bonus:
+            // base_key + key bounds them. The highest keys come in order, the
+            // rest only matter if the floor ends up below them.
             for (key, &n) in (by_key.cover..=i8::MAX as i32).zip(&by_key.counts) {
                 hist[bin(base_key + key)] += n as usize;
             }
             let mut taken: Vec<usize> = parts.iter().map(|(items, _)| items.iter().take_while(|x| bin(x.0) >= top).count()).collect();
             let done = |floor: i32, top: usize| floor != i32::MIN && (top == 0 || floor > top as i32 - 1 - BIN0);
+            // Without all of them, names bounded by `cover + 29` over base_key
+            // cannot settle it.
             let least = if complete { 0 } else { bin(base_key + by_key.cover + 30) };
             while want <= LAST_BATCH && !done(floor, top) && top > least {
                 let low = if floor == i32::MIN { 0 } else { bin(floor) }.max(least);
@@ -2629,7 +2655,7 @@ impl Searcher<'_> {
                             return None;
                         }
                         let x = word(w);
-                        if x.0 >> i & 1 == 0 || bound_of(info[k as usize], x.1 >> i & 1 != 0) < floor {
+                        if x.0 >> i & 1 == 0 || bound_of(info[k as usize], (x.1 >> i & 1 != 0, x.2 >> i & 1 != 0)) < floor {
                             return None;
                         }
                         score(k, x, re.as_ref(), &mut nbuf).filter(|c| c.bound >= floor)
@@ -2648,7 +2674,7 @@ impl Searcher<'_> {
                                         return None;
                                     }
                                     let x = word(w);
-                                    if x.0 >> i & 1 == 0 || bound_of(info[k as usize], x.1 >> i & 1 != 0) < floor {
+                                    if x.0 >> i & 1 == 0 || bound_of(info[k as usize], (x.1 >> i & 1 != 0, x.2 >> i & 1 != 0)) < floor {
                                         return None;
                                     }
                                     score(k, x, re.as_ref(), nbuf).filter(|c| c.bound >= floor)
@@ -2662,6 +2688,10 @@ impl Searcher<'_> {
                 (hits, floor, fkey) = best(hits.into_iter().chain(visit(&mut batch, fkey)).collect());
                 top = cut;
                 want *= 4;
+                // A tentative try that one batch does not settle has few good
+                // matches: a name table costs no more and typing can narrow
+                // it. So does any try whose first two batches turn up a
+                // handful of hits.
                 if tentative && !(done(floor, top) && floor >= base_key + by_key.cover) || hits.len() < q.limit / 4 && want > FIRST_BATCH * 4 {
                     if !complete {
                         break;
@@ -2669,6 +2699,8 @@ impl Searcher<'_> {
                     return Ok(None);
                 }
             }
+            // Then, if the floor is low, every other name that can still
+            // beat it, in one pass.
             if done(floor, top) && floor >= base_key + by_key.cover && (complete || floor > base_key + by_key.cover + 29) {
                 return Ok(Some(hits));
             }
@@ -2700,7 +2732,7 @@ impl Searcher<'_> {
                                 let i = m.trailing_zeros();
                                 m &= m - 1;
                                 let k = w * 64 + i as usize;
-                                let b = bound_of(info[k], x.1 >> i & 1 != 0);
+                                let b = bound_of(info[k], (x.1 >> i & 1 != 0, x.2 >> i & 1 != 0));
                                 if b >= floor
                                     && !scored(k, b)
                                     && let Some(c) = score(k as u32, x, re.as_ref(), nbuf).filter(|c| c.bound >= floor)
@@ -2727,7 +2759,7 @@ impl Searcher<'_> {
                                     let i = m.trailing_zeros();
                                     m &= m - 1;
                                     let k = wj * 64 + i as usize;
-                                    let b = bound_of(info[k], x.1 >> i & 1 != 0);
+                                    let b = bound_of(info[k], (x.1 >> i & 1 != 0, x.2 >> i & 1 != 0));
                                     if b >= floor
                                         && !scored(k, b)
                                         && let Some(c) = score(k as u32, x, re.as_ref(), nbuf).filter(|c| c.bound >= floor)
@@ -2748,6 +2780,11 @@ impl Searcher<'_> {
             Ok(Some(best(hits.into_iter().chain(visit(&mut rest, fkey)).collect()).0))
         };
         let mut from = Run { hits: Vec::new(), floor: i32::MIN, fkey: 0, top: BINS, want: FIRST_BATCH, listed: 0 };
+        // A short token first tries the names starting with it that it can
+        // find without a pass over every word: those with the highest keys,
+        // and those it can match whole (`index::ByKey`). Any other such name
+        // has no bonus above 30 and a key below `cover`. If that does not
+        // settle it, the pass goes on from there.
         if t.text.len() <= crate::index::SHORT && !scoped {
             let m = t.text.len();
             let whole = |k: &u32| {
@@ -2759,7 +2796,7 @@ impl Searcher<'_> {
                 let x = tb.word(k as usize / 64);
                 let i = k % 64;
                 if x.0 >> i & 1 != 0 {
-                    let c = bound_of(info[k as usize], x.1 >> i & 1 != 0);
+                    let c = bound_of(info[k as usize], (x.1 >> i & 1 != 0, x.2 >> i & 1 != 0));
                     h[bin(c)] += 1;
                     got.push((c, k));
                 }
@@ -2769,6 +2806,7 @@ impl Searcher<'_> {
                 Err(r) => from = r,
             }
         }
+        // Otherwise all of them, from a pass over the words in pieces.
         let mut tb_cache = vec![(0u64, 0u64, 0u64); idx.words];
         let workers = rayon::current_num_threads();
         let pieces = if idx.words <= INLINE_WORDS { 1 } else { workers * 2 };
@@ -2799,13 +2837,13 @@ impl Searcher<'_> {
                     }
                     slice[off + j] = xs[j];
                     let mut x = start[wj] & wm & xs[j].0;
-                    let clean = xs[j].1;
+                    let (clean, typo) = (xs[j].1, xs[j].2);
                     while x != 0 {
                         let i = x.trailing_zeros();
                         x &= x - 1;
                         let k = wj * 64 + i as usize;
                         if info[k].head == t0 {
-                            let c = bound_of(info[k], clean >> i & 1 != 0);
+                            let c = bound_of(info[k], (clean >> i & 1 != 0, typo >> i & 1 != 0));
                             h[bin(c)] += 1;
                             got.push((c, k as u32));
                         }
@@ -3003,6 +3041,7 @@ impl Searcher<'_> {
         let scan = Scan::new(q, self.live, &none, m, true, None);
         let max_rec = scan.max_rec;
         let path = if q.path_bits().0 != 0 { PATH_HIT } else { 0 };
+        // The most a word brings an entry through its folders.
         let most: Vec<i32> = (0..m).map(|i| by_dir(i, base[i] + FULL - pen(pos[i].text.len() + 1))).collect();
         let best = |mut hits: Vec<Hit>| {
             hits.sort_by_cached_key(|h| std::cmp::Reverse(self.sort_key(h)));
@@ -3011,6 +3050,9 @@ impl Searcher<'_> {
             let (floor, fkey) = last.unwrap_or((i32::MIN, 0));
             (hits, floor, fkey)
         };
+        // What an entry not seen yet can score: per word, the most its own
+        // name or a folder brings (its own name at least one's), plus the
+        // path bonus, the prior and the tweak.
         let tau_of = |t: &[(i32, i32)]| {
             t.iter().map(|&(a, b)| a.max(b)).sum::<i32>() - t.iter().map(|&(a, b)| (b - a).max(0)).min().unwrap_or(0) + path + p0 + max_rec
         };
@@ -3018,6 +3060,11 @@ impl Searcher<'_> {
         let (mut hits, mut floor, mut fkey): (Vec<Hit>, i32, u64) = (Vec::new(), i32::MIN, 0);
         let (mut want, mut work) = (SPREAD_FIRST, 0);
         loop {
+            // The next sources, about `want` entries: a word at a time, its
+            // best one if it can lower the bound (above what its sources
+            // cannot), then, when none can, any that can still hold a hit.
+            // (A source picked lowers its word's bound only once visited:
+            // what can still beat the floor goes by the bounds before.)
             let t: Vec<(i32, i32)> = words.iter().map(Word::term).collect();
             let (mut n, mut lower) = (0, true);
             while n < want {
@@ -3033,6 +3080,7 @@ impl Searcher<'_> {
                     if lower && s <= w.own_pin.max(w.dir_pin) {
                         continue;
                     }
+                    // Past one that cannot beat the floor, none can.
                     let rest: i32 = t.iter().enumerate().filter(|&(j, _)| j != i).map(|(_, &(a, b))| a.max(b)).sum::<i32>() + path + p0 + max_rec;
                     if hits.len() == q.limit && key(s + rest, 0) <= fkey {
                         if dir {
@@ -3044,6 +3092,8 @@ impl Searcher<'_> {
                         continue;
                     }
                     took = true;
+                    // Its sources of that bound: the first, then the rest
+                    // while the round is not past eight times what it wants.
                     let (mut first, cap) = (true, n.max(8 * want));
                     while std::mem::take(&mut first) || n < cap {
                         let (a, b) = w.heads();
@@ -3078,12 +3128,16 @@ impl Searcher<'_> {
                     lower = false;
                 }
             }
+            // Nothing new to visit: dropping what cannot make it may have
+            // settled it. Past the budget, the name table is cheaper.
             if names.is_empty() && trees.is_empty() {
                 return (hits.len() == q.limit && floor > tau_of(&words.iter().map(Word::term).collect::<Vec<_>>())).then_some(hits);
             }
             if work + n > SPREAD_BUDGET {
                 return None;
             }
+            // The names' entries not in a range seen, and the ranges not seen
+            // yet but for the entries of names seen.
             names.sort_unstable();
             names.dedup();
             names.retain(|&k| seen_names[k as usize >> 6] >> (k & 63) & 1 == 0);
@@ -3113,6 +3167,11 @@ impl Searcher<'_> {
                         top.sync(shared);
                         if b == u32::MAX {
                             let Some(nh) = hit(a).filter(|h| h.flags & NF_OK != 0) else { continue };
+                            // Entries come best prior first: past one that cannot
+                            // make it, none can.
+                            // The words not in it come from folders: at most what
+                            // their best ones bring, outside those what the rest
+                            // do.
                             let tweak = max_rec + if nh.flags & NF_APP != 0 { 25 } else { 0 } - if nh.flags & NF_DOT != 0 { 8 } else { 0 };
                             let up = || (0..m).filter(move |&t| nh.bits >> t & 1 == 0);
                             let lift = up().map(|t| most[t]).sum::<i32>() + path + tweak;
@@ -3139,6 +3198,7 @@ impl Searcher<'_> {
                         for (run, p) in idx.blocks(a as usize, b as usize) {
                             let mut dm = None;
                             for i in run {
+                                // A name no word fits holds no hit.
                                 let k = en.get(i);
                                 if (fits[k as usize >> 6] & !seen_names[k as usize >> 6]) >> (k & 63) & 1 == 0 {
                                     continue;
@@ -3192,6 +3252,7 @@ impl Searcher<'_> {
             (p0, (0..idx.d as u32).filter(|&d| prior[d as usize] as i32 > p0).collect())
         })
     }
+
     /// Several tokens: a hit has each in its own name or in a folder above
     /// it, so the names the rarest token matches and the subtrees of folders
     /// so named hold every hit. When those are few, they are all that gets
@@ -3253,6 +3314,10 @@ impl Searcher<'_> {
         let space = char_bit(b' ').trailing_zeros() as usize;
         let space = [idx.bitmap(BM_FIRST + space), idx.bitmap(BM_SECOND + space)];
         let en = idx.ent_names();
+        // The names' entries, and the subtrees of those that are folders
+        // (from above `lo` too: the scope's own ancestors). Past SELECTIVE
+        // entries in all, give up, or as soon as the chunks so far (handed
+        // out in order; a sixteenth at least) say twice that many are coming.
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
         let chunks = idx.words.div_ceil(CHUNK_WORDS);
         let (seen, quit, early) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
@@ -3332,12 +3397,15 @@ impl Searcher<'_> {
             return Err(early.load(Relaxed));
         }
         let merged = merge(trees);
+        // In those subtrees, entries whose name has the token are in `ents`.
         let first = ents.len();
         if first + merged.iter().map(|&(a, b)| (b - a) as usize).sum::<usize>() > SELECTIVE {
             return Err(false);
         }
         ents.extend(merged.iter().flat_map(|&(a, b)| a..b));
         if ents.len() <= INLINE_VISITS {
+            // Few (one thread's worth): names and folders scored as they
+            // come up.
             let none = NameTable::new(Vec::new(), Vec::new(), Vec::new(), 0, false, [i32::MIN; 16], i32::MIN);
             let scan = Scan::new(q, self.live, &none, pos.len(), true, ranges);
             let joined = q.joined();
@@ -3370,6 +3438,8 @@ impl Searcher<'_> {
                 },
             ));
         }
+        // Many: score the names of those entries and of the folders above
+        // them once, in one table, rather than per thread as they come up.
         let (de, dp) = (idx.dir_entries(), idx.dir_parents());
         let (mut bits, mut seen_dir) = (vec![0u64; idx.words], vec![0u64; idx.d.div_ceil(64)]);
         for &e in &ents {
@@ -3466,6 +3536,7 @@ impl Searcher<'_> {
         let tails = q.path_re.as_ref().and_then(path_suffixes);
         let names_tested = !q.not_exts.is_empty() || q.globs.iter().any(Glob::tests_names);
         if pos.is_empty() && neg.is_empty() && q.exts.is_empty() && q.name_re.is_none() && tails.is_none() && !names_tested {
+            // Every name passes with score 0; only its flags differ.
             return NameTable::new(Vec::new(), Vec::new(), Vec::new(), idx.n, true, [25; 16], 25);
         }
         // One token, no negation and an `ext:`: no folder memo reads the
@@ -3529,6 +3600,7 @@ impl Searcher<'_> {
          -> Option<NameHit> {
             let (name, wide) = idx.uname_into(k as u32, nbuf);
             let (w, bit) = (k / 64, |x: u64| x >> i & 1 != 0);
+            // A filter alone reads no name for its flags.
             let flags = match pos.is_empty() {
                 true => (if bit(dot[w]) { NF_DOT } else { 0 }) | (if bit(app[w]) { NF_APP } else { 0 }),
                 false => name_flags(name),
@@ -3553,6 +3625,8 @@ impl Searcher<'_> {
             if neg.iter().zip(&per[pos.len()..]).any(|(t, p)| bit(p.0[j].0) && token_matches(name, t)) {
                 h.flags |= NF_NEG;
             }
+            // As a file match it must hit a token and pass name filters;
+            // as a folder on someone's path, the raw token bits matter.
             let ok = (pos.is_empty() || h.bits != 0)
                 && h.flags & NF_NEG == 0
                 && (q.exts.is_empty() || ext_ok_k(k, name))
@@ -3573,9 +3647,14 @@ impl Searcher<'_> {
             }
             (ok || h.bits != 0 || h.flags & NF_NEG != 0).then_some(h)
         };
+        // One chunk of name ids: its words of the bitset and rank, and its
+        // hits in id order (into a spare buffer). Words with candidates go
+        // in pairs where they can (see `TokenBits::words`). `per` is the
+        // task's scratch.
         let chunk = |c: usize, bits: &mut [u64], rank: &mut [u16], mut hits: Vec<NameHit>, per: &mut [Pair], nbuf: &mut Vec<u8>| {
             let (mut ok, mut max_own, mut max_any) = (0, [i32::MIN; 16], i32::MIN);
             let (lo, n) = (c * CHUNK_WORDS, bits.len());
+            // The chunk's words with candidates, as a bitset.
             let mut todo: Todo = std::array::from_fn(|g| 1u64.checked_shl(n.saturating_sub(g * 64) as u32).map_or(!0, |b| b - 1));
             if let Some(f) = from {
                 let words = if f.hits[c].is_empty() { Todo::default() } else { nonzero(&f.bits[lo..lo + n]) };
@@ -3603,9 +3682,13 @@ impl Searcher<'_> {
                         p.0 = if pair { tb.words::<2>(w) } else { [tb.word(w), (0, 0, 0)] };
                     }
                     for j in 0..1 + pair as usize {
+                        // A word's rank counts the chunk's hits before it
+                        // (read only for words with a hit).
                         let (wi, w) = (wi + j, w + j);
                         rank[wi] = hits.len() as u16;
                         let mut any = per.iter().take(toks.len()).fold(0, |a, p| a | p.0[j].0);
+                        // With no positive token every name is a candidate,
+                        // unless a name filter says which can pass.
                         if pos.is_empty() {
                             let re = re_bits.as_ref().map_or(!0, |f| f.iter().fold(0, |a, t| a | t.word(w).0));
                             let globs = glob_bits.iter().fold(!0, |m, g| m & g.iter().fold(0, |a, t| a | t.word(w).0));
@@ -3629,8 +3712,12 @@ impl Searcher<'_> {
             }
             (hits, ok, max_own, max_any)
         };
+        // A spare pair from the last table (its bits cleared; ranks are only
+        // read where a bit is set), or fresh ones.
         let spare_bits = BITS_POOL.lock().unwrap().pop().filter(|(b, _)| b.len() == idx.words);
         let (mut bits, mut rank) = spare_bits.unwrap_or_else(|| (vec![0; idx.words], vec![0; idx.words]));
+        // A few thousand words to look at (a small index, a scope, a
+        // narrowed table) take less time than waking threads.
         let few = from.map_or(within.map_or(idx.words, |s| if s.busy { s.names } else { s.words }), |f| f.len) <= INLINE_WORDS;
         let mut spare = std::mem::take(&mut *HIT_POOL.lock().unwrap());
         spare.resize_with(idx.words.div_ceil(CHUNK_WORDS), Vec::new);
@@ -3642,6 +3729,7 @@ impl Searcher<'_> {
         } else {
             let slots = Cells::new(chunks.map(Some));
             par_each(slots.0.len(), scratch, |(per, nbuf), c| {
+                // Safety: par_each runs each chunk once.
                 let ((b, r), h) = unsafe { slots.take(c) }.unwrap();
                 chunk(c, b, r, h, per, nbuf)
             })
@@ -3750,8 +3838,8 @@ impl Searcher<'_> {
 /// Debug switch: always take the full pass (for checking the selective one).
 pub static FULL_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Clone, Copy)]
 /// One query's entry scoring, shared by the two strategies.
+#[derive(Clone, Copy)]
 struct Scan<'a> {
     q: &'a Query,
     live: &'a Live,
@@ -3793,6 +3881,7 @@ impl<'a> Scan<'a> {
             }
             for t in 0..self.npos {
                 if nh.bits & (1 << t) == 0 {
+                    // Matched by a folder on the path instead.
                     score += memo.best.get(t).map_or(6, |&b| b as i32 * 3 / 4);
                 }
             }
@@ -3849,6 +3938,7 @@ impl<'a> Scan<'a> {
                 return None;
             }
         }
+        // Globs the folder ranges and name tests don't settle alone.
         if self.slow {
             idx.path(i, pbuf);
             if !q.globs.iter().filter(|g| !g.split()).all(|g| g.matches_path(pbuf, q.scope.as_deref())) {
@@ -3858,6 +3948,10 @@ impl<'a> Scan<'a> {
         Some(key)
     }
 
+    /// The most an entry of a block in folder `p` can score: the best name
+    /// hit that can still complete its tokens with `p`'s folders (`m`),
+    /// plus those folders, the path bonus, `p`'s prior (`dp`) and the
+    /// zone's best recency (`z_rec`). MIN if none can; MAX if unbounded.
     #[inline(always)]
     fn block_upper(&self, m: DirMemo, dp: i32, z_rec: i32) -> i32 {
         if !self.need_dirs {
@@ -4249,10 +4343,17 @@ struct NameTable {
     rank: Vec<u16>,
     hits: Vec<Vec<NameHit>>,
     len: usize,
+    /// Entries carrying a name that passes as a match (NF_OK).
     ok_entries: usize,
+    /// Every name, unscored (no token or name filter): only `dense` works.
     all: bool,
+    /// The best score with its rank tweak among passing names, by the set of
+    /// tokens their own name hits (`NameHit::bits`): see `Scan::block_upper`.
     max_own: [i32; 16],
+    /// The same over every passing name.
     max_any: i32,
+    /// For a pass over every entry: each name's `Short` (zero if absent), a
+    /// direct index with a quarter of a hit's bytes.
     dense: std::sync::OnceLock<Vec<Short>>,
 }
 
@@ -4874,25 +4975,70 @@ mod tests {
                 full_hits.sort_by_cached_key(|h| std::cmp::Reverse(searcher.sort_key(h)));
                 full_hits.truncate(q.limit);
 
-                // Reference: unpruned entry-by-entry Scan::score with floor=0.
-                let mut pbuf = Vec::new();
-                let mut expected = Vec::new();
-                for i in 1..live.base.n {
-                    let Some(nh) = scored.names.get(live.base.ent_name(i)) else { continue };
-                    let p = live.base.parent(i);
-                    let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
-                    if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, q.path_re.as_ref()) {
-                        expected.push(k);
-                    }
-                }
-                expected.sort_unstable_by(|a, b| b.cmp(a));
-                expected.truncate(q.limit);
-                let exp_pairs: Vec<(u32, i32)> =
-                    expected.into_iter().map(|k| ((!(k as u32)) & !(1 << 31), ((k >> 32) as i64 + i32::MIN as i64) as i32)).collect();
+                let exp_pairs = unpruned_top(&searcher, &q);
                 let got_pairs: Vec<(u32, i32)> = got.into_iter().map(|h| (h.idx, h.score)).collect();
                 let full_pairs: Vec<(u32, i32)> = full_hits.into_iter().map(|h| (h.idx, h.score)).collect();
                 assert_eq!(got_pairs, exp_pairs, "search_once mismatch for {qs:?}");
                 assert_eq!(full_pairs, exp_pairs, "Scan::full mismatch for {qs:?}");
+            }
+        }
+    }
+
+    /// The top `q.limit` (entry, score) pairs from scoring every entry with
+    /// no pruning.
+    fn unpruned_top(searcher: &Searcher, q: &Query) -> Vec<(u32, i32)> {
+        let live = searcher.live;
+        let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
+        let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
+        let scored = searcher.names(q, &pos, &neg, 1, live.base.n);
+        let need_dirs = pos.len() > 1 || !neg.is_empty();
+        let memo = need_dirs.then(|| searcher.dir_tokens(&scored.names));
+        let scan = Scan::new(q, live, &scored.names, pos.len(), need_dirs, None);
+        let mut pbuf = Vec::new();
+        let mut expected = Vec::new();
+        for i in 1..live.base.n {
+            let Some(nh) = scored.names.get(live.base.ent_name(i)) else { continue };
+            let p = live.base.parent(i);
+            let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
+            if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, q.path_re.as_ref()) {
+                expected.push(k);
+            }
+        }
+        expected.sort_unstable_by(|a, b| b.cmp(a));
+        expected.truncate(q.limit);
+        expected.into_iter().map(|k| ((!(k as u32)) & !(1 << 31), ((k >> 32) as i64 + i32::MIN as i64) as i32)).collect()
+    }
+
+    #[test]
+    fn ranked_bound_covers_typo_stems() {
+        let put = |l: &mut Listing, nm: &str, kind: u8, child: u32| {
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: nm.len() as u16, kind, size: 0, mtime: 1, child });
+            l.names.extend_from_slice(nm.as_bytes());
+        };
+        let stem_typo = |stem: &str, tail: usize| format!("{stem}.{}", "a".repeat(tail));
+        let long_tail = "z".repeat(72);
+        for (word, head, tail, rival, rival_in_users, winner) in [
+            ("report", "ztroper", "", "repoxxrt", false, stem_typo("xreport", 72)),
+            ("_abcd", "zdcba_", long_tail.as_str(), "_abxxcd", true, stem_typo("x_abcd", 73)),
+        ] {
+            let mut root = Listing::default();
+            let mut users = Listing { id: 1, ..Listing::default() };
+            put(&mut root, "Users", KIND_DIR, 1);
+            for i in 0..24_000 {
+                put(&mut root, &format!("{head}{i:05}{tail}"), KIND_FILE, NONE);
+            }
+            put(if rival_in_users { &mut users } else { &mut root }, rival, KIND_FILE, NONE);
+            put(&mut root, &winner, KIND_FILE, NONE);
+            let live = Live::new(Index::build(vec![root, users], 0, 1, b"/Users"));
+            let searcher = Searcher { live: &live };
+            for limit in [1, 2] {
+                let q = Query::parse(&format!("limit:{limit} {word}"), "/Users").unwrap();
+                for q in [q.clone(), q.deepen()] {
+                    *live.names_cache.last.lock().unwrap() = None;
+                    assert!(searcher.rankable(&q, 1, live.base.n).is_some(), "{word} not rankable");
+                    let got: Vec<(u32, i32)> = searcher.search_once(&q).into_iter().map(|h| (h.idx, h.score)).collect();
+                    assert_eq!(got, unpruned_top(&searcher, &q), "limit:{limit} {word} deep={}", q.tokens[0].deep);
+                }
             }
         }
     }
