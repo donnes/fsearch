@@ -64,13 +64,8 @@ fn build(home: &str, dir: &Path) {
     let names_s = t.elapsed().as_secs_f64();
     // As the engine's first content build: 8 threads at user-initiated QoS
     // (one batch at a time).
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(8)
-        .start_handler(|_| unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
-        })
-        .build()
-        .unwrap();
+    let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(8).start_handler(|_| fsearch::sys::set_qos(fsearch::sys::Qos::UserInitiated)).build().unwrap();
     let t = Instant::now();
     let mut c = Content::open(dir.join("content"));
     let wants = content::wants(&live, home.as_bytes(), &[], &[home.as_bytes().to_vec()]);
@@ -119,13 +114,8 @@ fn wants(home: &str, dir: &Path) {
 
 fn measure(home: &str, dir: &Path) {
     let live = Live::new(Index::build(scan_home(home.as_bytes()), 0, fsearch::query::now_secs(), home.as_bytes()));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(8)
-        .start_handler(|_| unsafe {
-            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
-        })
-        .build()
-        .unwrap();
+    let pool =
+        rayon::ThreadPoolBuilder::new().num_threads(8).start_handler(|_| fsearch::sys::set_qos(fsearch::sys::Qos::UserInitiated)).build().unwrap();
     let t = Instant::now();
     let mut c = Content::open(dir.to_path_buf());
     let todo = c.diff(content::wants(&live, home.as_bytes(), &[], &[home.as_bytes().to_vec()]));

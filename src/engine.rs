@@ -154,6 +154,7 @@ fn log(msg: impl AsRef<str>) {
 
 /// Never let indexing download iCloud placeholders: on the calling thread,
 /// opening or listing a dataless file fails fast instead of materializing it.
+#[cfg(target_os = "macos")]
 pub fn no_materialize() {
     unsafe extern "C" {
         fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
@@ -161,6 +162,10 @@ pub fn no_materialize() {
     // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, OFF
     unsafe { setiopolicy_np(3, 1, 1) };
 }
+
+/// Linux has no dataless files to materialize.
+#[cfg(target_os = "linux")]
+pub fn no_materialize() {}
 
 /// Searches run here, at user-interactive QoS: an app's background executor
 /// (or any low-QoS caller) would otherwise put the scan on efficiency cores.
@@ -180,7 +185,7 @@ fn pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .thread_name(|i| format!("fsearch-search-{i}"))
             .start_handler(|_| {
-                unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+                crate::sys::set_qos(crate::sys::Qos::UserInteractive);
                 crate::alloc::keep_on_this_thread();
             })
             .build()
@@ -203,7 +208,7 @@ fn warmer() -> &'static std::thread::Thread {
     static T: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let t = std::thread::Builder::new().name("fsearch-warm".into()).spawn(|| {
-            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+            crate::sys::set_qos(crate::sys::Qos::UserInteractive);
             loop {
                 let (from, until, now) = (WARM_FROM.load(Ordering::SeqCst), WARM_UNTIL.load(Ordering::SeqCst), now_ns());
                 if now >= until {
@@ -749,6 +754,7 @@ fn wait_for_index(s: &Arc<Shared>) -> Option<Index> {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[rustfmt::skip]
 const GATED_IN_HOME: &[&str] = &[
     "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/Containers", "Library/Group Containers",
@@ -756,22 +762,36 @@ const GATED_IN_HOME: &[&str] = &[
 ];
 
 /// Folders macOS guards with a consent prompt (or that hold other volumes).
+#[cfg(target_os = "macos")]
 pub fn gated(home: &str) -> Vec<Vec<u8>> {
     let home = home.trim_end_matches('/');
     GATED_IN_HOME.iter().map(|d| format!("{home}/{d}").into_bytes()).chain([b"/Volumes".to_vec()]).collect()
 }
 
+/// Linux guards no folder with a consent prompt.
+#[cfg(target_os = "linux")]
+pub fn gated(_home: &str) -> Vec<Vec<u8>> {
+    Vec::new()
+}
+
 /// The system TCC database is readable only with Full Disk Access, and
 /// trying without it fails immediately (no prompt).
+#[cfg(target_os = "macos")]
 pub fn has_full_disk_access() -> bool {
     std::fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
 }
 
-fn content_pool(threads: usize, qos: libc::qos_class_t) -> rayon::ThreadPool {
+/// Linux has no Full Disk Access: what the user may read is what we read.
+#[cfg(target_os = "linux")]
+pub fn has_full_disk_access() -> bool {
+    true
+}
+
+fn content_pool(threads: usize, qos: crate::sys::Qos) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .start_handler(move |_| unsafe {
-            libc::pthread_set_qos_class_self_np(qos, 0);
+        .start_handler(move |_| {
+            crate::sys::set_qos(qos);
             no_materialize();
         })
         .build()
@@ -781,8 +801,8 @@ fn content_pool(threads: usize, qos: libc::qos_class_t) -> rayon::ThreadPool {
 fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // Indexing file contents is background work: utility QoS keeps it off
     // the user's way (lower CPU priority and IO tier).
-    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
-    let pool = content_pool(4, libc::qos_class_t::QOS_CLASS_UTILITY);
+    crate::sys::set_qos(crate::sys::Qos::Utility);
+    let pool = content_pool(4, crate::sys::Qos::Utility);
     let home = shared.home.as_bytes().to_vec();
     // First run, while the whole disk is listed: index the folders searches
     // ask about from their early indexes. (A request that comes as the
@@ -887,7 +907,7 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
     let fast;
     let pool = if first {
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
-        fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED);
+        fast = content_pool(threads, crate::sys::Qos::UserInitiated);
         &fast
     } else {
         pool
@@ -951,14 +971,24 @@ fn full_build(shared: &Shared, event_id: u64) -> Index {
     if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx }
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
 
 /// Hand freed allocator memory back to the OS after big transient work
 /// (index builds, content batches) instead of letting malloc cache it.
+#[cfg(target_os = "macos")]
 fn release_memory() {
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+#[cfg(target_os = "linux")]
+fn release_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0)
+    };
 }
 
 fn compact(shared: &Shared) {
@@ -1511,8 +1541,17 @@ fn relist_in(last: Option<Instant>, now: Instant) -> Option<Duration> {
 }
 
 /// Default data dir: `~/Library/Application Support/FSearch`.
+#[cfg(target_os = "macos")]
 pub fn default_dir(home: &str) -> PathBuf {
     Path::new(home).join("Library/Application Support/FSearch")
+}
+
+/// Default data dir: `$XDG_DATA_HOME/fsearch`, or `~/.local/share/fsearch`.
+#[cfg(target_os = "linux")]
+pub fn default_dir(home: &str) -> PathBuf {
+    // (The XDG spec ignores a relative path.)
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    data.unwrap_or_else(|| Path::new(home).join(".local/share")).join("fsearch")
 }
 
 #[cfg(test)]
@@ -1539,6 +1578,7 @@ mod tests {
     /// gated folders compare paths to it.
     #[test]
     fn home_with_trailing_slash() {
+        #[cfg(target_os = "macos")]
         assert_eq!(gated("/h/")[0], b"/h/Desktop");
         assert_eq!(follower("home", "/h//").home(), "/h");
     }

@@ -32,11 +32,12 @@ fn home() -> String {
 }
 
 fn data_dir() -> PathBuf {
-    let d = PathBuf::from(home()).join("Library/Application Support/FSearch");
+    let d = fsearch::default_dir(&home());
     std::fs::create_dir_all(&d).ok();
     d
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
 }
@@ -45,11 +46,15 @@ fn main() {
     // Never let a search download iCloud placeholders: opening or listing a
     // dataless file/dir fails fast instead of materializing it.
     // (IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, OFF)
-    unsafe { setiopolicy_np(3, 0, 1) };
+    #[cfg(target_os = "macos")]
+    unsafe {
+        setiopolicy_np(3, 0, 1)
+    };
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         None | Some("-h" | "--help") => eprintln!("{USAGE}"),
         Some("serve") => {
+            #[cfg(target_os = "macos")]
             space_efficient();
             server::serve(data_dir(), home())
         }
@@ -76,6 +81,7 @@ fn main() {
 /// space-efficient mode, read only at launch, it hands them back: the daemon
 /// idles at 5-15 MB on the M6, for searches ~8% slower. So `serve` restarts
 /// itself in it.
+#[cfg(target_os = "macos")]
 fn space_efficient() {
     if std::env::var_os("MallocSpaceEfficient").is_none()
         && let Ok(exe) = std::env::current_exe()
@@ -146,7 +152,7 @@ fn bench(qs: &str) {
     let content = grep.as_ref().map(|_| fsearch::content::Content::open_shared(dir.join("content")));
     let pool = rayon::ThreadPoolBuilder::new()
         .start_handler(|_| {
-            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+            fsearch::sys::set_qos(fsearch::sys::Qos::UserInteractive);
             fsearch::alloc::keep_on_this_thread();
         })
         .build()
@@ -204,6 +210,9 @@ fn domain() -> String {
 }
 
 fn install(login: bool) {
+    if login && cfg!(target_os = "linux") {
+        die("--login starts the daemon through launchd, on macOS only");
+    }
     // A plain reinstall keeps an existing login agent.
     let login = login || plist_path().exists();
     let bin = PathBuf::from(home()).join(".local/bin/fsearch");
