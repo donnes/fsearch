@@ -2290,21 +2290,13 @@ impl Searcher<'_> {
         {
             return hits;
         }
-        let spread_first = pos.len() != 2 || pos.iter().all(|t| t.text.len() <= 4 && t.text.iter().all(u8::is_ascii_alphabetic));
-        if spread_first
-            && ranges.is_none()
-            && let Some(hits) = self.spread(q, &pos, &neg, lo, hi)
-        {
-            return hits;
-        }
-        if pos.len() == 2
+        let try_pair = pos.len() == 2
             && !FULL_PASS.load(std::sync::atomic::Ordering::Relaxed)
-            && let Some(hits) = self.pair_search(q, &pos, &neg, lo, hi, ranges)
-        {
+            && !pos.iter().all(|t| t.text.len() <= 4 && t.text.iter().all(u8::is_ascii_alphabetic));
+        if try_pair && let Some(hits) = self.pair_search(q, &pos, &neg, lo, hi, ranges) {
             return hits;
         }
-        if !spread_first
-            && ranges.is_none()
+        if ranges.is_none()
             && let Some(hits) = self.spread(q, &pos, &neg, lo, hi)
         {
             return hits;
@@ -3159,6 +3151,17 @@ impl Searcher<'_> {
             return None;
         }
         let (t0, t1) = (pos[0], pos[1]);
+        let u = idx.u as f64;
+        let guess = |t: &Token| {
+            let twice = crate::index::doubled(&t.text);
+            (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| {
+                let cnt = if twice & (1 << c) != 0 { idx.double_count(c) } else { idx.class_count(c) };
+                e * cnt as f64 / u
+            })
+        };
+        if guess(t0).max(guess(t1)) < 80_000.0 || guess(t0).min(guess(t1)) < 2_000.0 {
+            return None;
+        }
         let (tb0, tb1) = (TokenBits::new(idx, t0), TokenBits::new(idx, t1));
         let (en, name_prior, dir_prior) = (idx.ent_names(), idx.name_prior(), idx.dir_prior());
         let space_c = char_bit(b' ').trailing_zeros() as usize;
