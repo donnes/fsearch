@@ -194,6 +194,9 @@ fn put_nibbles(out: &mut Vec<u8>, d: &[u8]) {
 /// Append name `s` packed, if it has a hash-like run (hex digits of one
 /// case, HEX_RUN or more; a UUID) and packing makes it shorter.
 fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < HEX_RUN {
+        return false;
+    }
     let start = out.len();
     out.push(PACKED);
     let (mut i, mut lit, mut any) = (0, 0, false);
@@ -909,35 +912,92 @@ impl Index {
         parent[0] = 0;
         drop(dir_of);
 
-        // Intern names in entry order.
-        let mut ids: HashMap<&[u8], u32, Fx> = HashMap::with_capacity_and_hasher(n / 3, Fx);
+        // Intern names in entry order using parallel pre-hashing + flat open-addressed table.
+        let hashes: Vec<u64> = (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 14)
+            .map(|i| {
+                let nm = &names[name_off[i] as usize..][..name_len[i] as usize];
+                fast_hash(nm)
+            })
+            .collect();
+        let mut cap = (n / 2).next_power_of_two().max(64);
+        let mut mask = cap - 1;
+        let mut table = vec![0u64; cap];
         let mut ent_name = vec![0u32; n];
-        let mut uoff = vec![0u32];
+        let mut uoff = Vec::with_capacity(n / 3 + 1);
+        uoff.push(0u32);
         let mut unames: Vec<u8> = Vec::with_capacity(names.len() / 2);
+        let mut u = 0usize;
         for i in 0..n {
             let nm = &names[name_off[i] as usize..][..name_len[i] as usize];
-            let next = ids.len() as u32;
-            let id = *ids.entry(nm).or_insert_with(|| {
-                unames.extend_from_slice(nm);
-                uoff.push(unames.len() as u32);
-                next
-            });
+            let h = hashes[i];
+            let tag = h & !0xFFFF_FFFFu64;
+            let mut slot = h as usize & mask;
+            let id = loop {
+                let cur = table[slot];
+                if cur == 0 {
+                    let id = u as u32;
+                    table[slot] = tag | (id as u64 + 1);
+                    u += 1;
+                    unames.extend_from_slice(nm);
+                    uoff.push(unames.len() as u32);
+                    if u * 10 >= cap * 7 {
+                        cap *= 2;
+                        mask = cap - 1;
+                        table = vec![0u64; cap];
+                        for uid in 0..u {
+                            let uh = fast_hash(&unames[uoff[uid] as usize..uoff[uid + 1] as usize]);
+                            let mut s = uh as usize & mask;
+                            while table[s] != 0 {
+                                s = (s + 1) & mask;
+                            }
+                            table[s] = (uh & !0xFFFF_FFFFu64) | (uid as u64 + 1);
+                        }
+                    }
+                    break id;
+                }
+                if (cur & !0xFFFF_FFFFu64) == tag {
+                    let uid = (cur as u32 - 1) as usize;
+                    if &unames[uoff[uid] as usize..uoff[uid + 1] as usize] == nm {
+                        break uid as u32;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            };
             ent_name[i] = id;
         }
-        let u = ids.len();
-        drop(ids);
-        // The names as stored: hash-like runs packed (see `pack_name`).
-        let (mut stored, mut soff) = (Vec::with_capacity(unames.len()), vec![0u32]);
-        for k in 0..u {
-            let nm = &unames[uoff[k] as usize..uoff[k + 1] as usize];
-            if !pack_name(nm, &mut stored) {
-                stored.extend_from_slice(nm);
+        drop((hashes, table));
+        // The names as stored: hash-like runs packed in parallel chunks.
+        const PACK_CHUNK: usize = 4096;
+        let packed_chunks: Vec<(Vec<u8>, Vec<u32>)> = (0..u.div_ceil(PACK_CHUNK))
+            .into_par_iter()
+            .map(|c| {
+                let a = c * PACK_CHUNK;
+                let b = (a + PACK_CHUNK).min(u);
+                let mut buf = Vec::with_capacity((uoff[b] - uoff[a]) as usize);
+                let mut lens = Vec::with_capacity(b - a);
+                for k in a..b {
+                    let nm = &unames[uoff[k] as usize..uoff[k + 1] as usize];
+                    let before = buf.len();
+                    if !pack_name(nm, &mut buf) {
+                        buf.extend_from_slice(nm);
+                    }
+                    lens.push((buf.len() - before) as u32);
+                }
+                (buf, lens)
+            })
+            .collect();
+        let stored_len: usize = packed_chunks.iter().map(|(b, _)| b.len()).sum();
+        let mut soff = Vec::with_capacity(u + 1);
+        soff.push(0u32);
+        for (_, lens) in &packed_chunks {
+            for &l in lens {
+                soff.push(*soff.last().unwrap() + l);
             }
-            soff.push(stored.len() as u32);
         }
         let words = u.div_ceil(64);
-        // Each 64-name block's word of every bitmap, then transposed so each
-        // bitmap is contiguous.
+        // Each 64-name block's word of every bitmap, transposed directly into the mmap below.
         let mut by_block = vec![0u64; words * NBITMAPS];
         by_block.par_chunks_mut(NBITMAPS).enumerate().for_each(|(w, out)| {
             for k in w * 64..(w * 64 + 64).min(u) {
@@ -946,13 +1006,6 @@ impl Index {
                 }
             }
         });
-        let mut ubits = vec![0u64; words * NBITMAPS];
-        ubits.par_chunks_mut(words).enumerate().for_each(|(b, out)| {
-            for (w, o) in out.iter_mut().enumerate() {
-                *o = by_block[w * NBITMAPS + b];
-            }
-        });
-        drop(by_block);
         enc.truncate(n);
         // Entries grouped by name (counting sort keeps them ascending).
         let mut ne_off = vec![0u32; u + 1];
@@ -1007,28 +1060,45 @@ impl Index {
         let mut starts: Vec<u32> = (0..d as u32).filter(|&k| dir_len[k as usize] > 0).collect();
         starts.sort_unstable_by_key(|&k| dir_start[k as usize]);
         let nblocks = starts.len() + 1;
-        // Sizes, mtimes and the per-dir arrays go in `Runs`.
         let dir_parent: Vec<u32> = dir_entry.iter().map(|&e| parent[e as usize]).collect();
         let runs: [&[u32]; 7] = [&enc, &mtime[..n], &dir_entry, &dir_start, &dir_len, &end, &dir_parent];
         let shapes = runs.map(run_shapes);
         let run_words = shapes.each_ref().map(|s| s.iter().map(|r| r.1 as usize).sum());
-        // Name offsets in u16s past a u32 per group of names: 32 a group
-        // unless names so long that its span overflows a u16.
         let shift = (0..=5).rev().find(|&s| soff.chunks(1 << s).all(|c| c[c.len() - 1] - c[0] <= u16::MAX as u32)).unwrap();
 
-        // Write the blob, freeing each array once its last reader is done:
-        // the build's peak is here, the blob beside the arrays it copies.
-        let (off, total) = layout(&section_lens(n, d, u, stored.len(), nblocks, shift, run_words));
+        let (off, total) = layout(&section_lens(n, d, u, stored_len, nblocks, shift, run_words));
         let mut m = MmapMut::map_anon(total).expect("anon map");
         let at = |s: Sec| off[s as usize]..;
         let put = |m: &mut [u8], v: &[u8]| m[..v.len()].copy_from_slice(v);
-        put(&mut m[at(Sec::NameBits)], as_bytes(&ubits));
-        drop(ubits);
+        {
+            let nb_len = words * NBITMAPS * 8;
+            if words > 0 {
+                m[off[Sec::NameBits as usize]..off[Sec::NameBits as usize] + nb_len]
+                    .par_chunks_mut(words * 8)
+                    .enumerate()
+                    .for_each(|(b, out)| {
+                        for w in 0..words {
+                            out[w * 8..w * 8 + 8].copy_from_slice(&by_block[w * NBITMAPS + b].to_ne_bytes());
+                        }
+                    });
+            }
+        }
+        drop(by_block);
         put(&mut m[at(Sec::NameBase)], as_bytes(&soff.iter().step_by(1 << shift).copied().collect::<Vec<_>>()));
         put(&mut m[at(Sec::NameOff)], as_bytes(&soff.iter().enumerate().map(|(k, &o)| (o - soff[k >> shift << shift]) as u16).collect::<Vec<_>>()));
-        put(&mut m[at(Sec::Names)], &stored);
-        put_bits(&mut m[at(Sec::EntName)], ent_name.iter().copied(), width(u));
-        put_bits(&mut m[at(Sec::Kind)], kind[..n].iter().map(|&k| k as u32), 4);
+        {
+            let mut dest = &mut m[off[Sec::Names as usize]..off[Sec::Names as usize] + stored_len];
+            let mut pairs: Vec<(&[u8], &mut [u8])> = Vec::with_capacity(packed_chunks.len());
+            for (buf, _) in &packed_chunks {
+                let (mine, tail) = dest.split_at_mut(buf.len());
+                pairs.push((buf.as_slice(), mine));
+                dest = tail;
+            }
+            pairs.into_par_iter().for_each(|(src, dst)| dst.copy_from_slice(src));
+        }
+        drop(packed_chunks);
+        put_bits_par(&mut m[at(Sec::EntName)], &ent_name, width(u));
+        put_bits_par_u8(&mut m[at(Sec::Kind)], &kind[..n], 4);
         let mut bits = vec![0u64; n.div_ceil(64)];
         for s in std::iter::once(0).chain(starts.iter().map(|&k| dir_start[k as usize])) {
             bits[s as usize / 64] |= 1 << (s % 64);
@@ -1038,36 +1108,89 @@ impl Index {
         put(&mut m[at(Sec::ParentRank)], as_bytes(&rank));
         put_bits(&mut m[at(Sec::ParentMap)], std::iter::once(0).chain(starts.iter().copied()), width(d));
         drop((bits, rank, starts));
-        put_runs(&mut m[at(Sec::Size)], &enc, &shapes[0]);
-        put_runs(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
+        put_runs_par(&mut m[at(Sec::Size)], &enc, &shapes[0]);
+        put_runs_par(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
         put(&mut m[at(Sec::Zones)], as_bytes(&zones(&kind[..n], &enc, &mtime[..n])));
         drop((kind, enc, mtime));
-        put_runs(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
-        put_runs(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
-        put_runs(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
-        put_runs(&mut m[at(Sec::DirEnd)], &end, &shapes[5]);
-        put_runs(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
+        put_runs_par(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
+        put_runs_par(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
+        put_runs_par(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
+        put_runs_par(&mut m[at(Sec::DirEnd)], &end, &shapes[5]);
+        put_runs_par(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
         put(&mut m[at(Sec::DirPrior)], as_bytes(&prior));
         drop((dir_entry, dir_start, dir_len, end, dir_parent, shapes));
-        // Each name's entries best location prior first (then ascending): a
-        // search visiting them can stop at the first that cannot make it.
-        ne.par_sort_unstable_by_key(|&e| (ent_name[e as usize], std::cmp::Reverse(prior[parent[e as usize] as usize]), e));
-        put_bits(&mut m[at(Sec::NameEntsOff)], ne_off.iter().copied(), width(n + 1));
-        put_bits(&mut m[at(Sec::NameEnts)], ne.iter().copied(), width(n));
-        drop((ne_off, ne));
-        let mut name_prior = vec![i8::MIN; u];
-        for (i, &k) in ent_name.iter().enumerate().skip(1) {
-            name_prior[k as usize] = name_prior[k as usize].max(prior[parent[i] as usize]);
+        // Counting sort already grouped `ne` by `ent_name` (ascending `e`):
+        // only sort slices with more than one entry and varying `prior`.
+        let mut slices: Vec<(usize, usize, &mut [u32])> = Vec::new();
+        let mut rest_ne = ne.as_mut_slice();
+        let mut cur_off = 0usize;
+        const SORT_CHUNK: usize = 4096;
+        let mut k = 0;
+        while k < u {
+            let end_k = (k + SORT_CHUNK).min(u);
+            let end_off = ne_off[end_k] as usize;
+            let (mine, tail) = rest_ne.split_at_mut(end_off - cur_off);
+            slices.push((k, end_k, mine));
+            rest_ne = tail;
+            cur_off = end_off;
+            k = end_k;
         }
+        slices.into_par_iter().for_each(|(a, b, chunk)| {
+            let base = ne_off[a] as usize;
+            for k in a..b {
+                let s = ne_off[k] as usize - base;
+                let e = ne_off[k + 1] as usize - base;
+                if e - s <= 1 {
+                    continue;
+                }
+                let sl = &mut chunk[s..e];
+                let p0 = prior[parent[sl[0] as usize] as usize];
+                if sl[1..].iter().any(|&x| prior[parent[x as usize] as usize] != p0) {
+                    sl.sort_unstable_by_key(|&x| (std::cmp::Reverse(prior[parent[x as usize] as usize]), x));
+                }
+            }
+        });
+        put_bits_par(&mut m[at(Sec::NameEntsOff)], &ne_off, width(n + 1));
+        put_bits_par(&mut m[at(Sec::NameEnts)], &ne, width(n));
+        let root_name = ent_name.first().copied().unwrap_or(u32::MAX) as usize;
+        let name_prior: Vec<i8> = (0..u)
+            .into_par_iter()
+            .with_min_len(1 << 13)
+            .map(|k| {
+                let s = ne_off[k] as usize;
+                let e = ne_off[k + 1] as usize;
+                if s == e {
+                    i8::MIN
+                } else if k == root_name {
+                    ne[s..e].iter().filter(|&&x| x != 0).map(|&x| prior[parent[x as usize] as usize]).max().unwrap_or(i8::MIN)
+                } else {
+                    prior[parent[ne[s] as usize] as usize]
+                }
+            })
+            .collect();
+        drop((ne_off, ne));
         put(&mut m[at(Sec::NamePrior)], as_bytes(&name_prior));
-        let info: Vec<NameInfo> =
-            (0..u).into_par_iter().map(|k| NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k])).collect();
-        put(&mut m[at(Sec::NameInfo)], as_bytes(&info));
+        {
+            const NI_SIZE: usize = std::mem::size_of::<NameInfo>();
+            let ni_len = u * NI_SIZE;
+            m[off[Sec::NameInfo as usize]..off[Sec::NameInfo as usize] + ni_len]
+                .par_chunks_mut(NI_SIZE * 4096)
+                .enumerate()
+                .for_each(|(c, out)| {
+                    let a = c * 4096;
+                    let b = (a + 4096).min(u);
+                    for k in a..b {
+                        let ni = NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k]);
+                        let dst = &mut out[(k - a) * NI_SIZE..(k - a + 1) * NI_SIZE];
+                        dst.copy_from_slice(as_bytes(std::slice::from_ref(&ni)));
+                    }
+                });
+        }
         let (table, slots) = ext_slots(&unames, &uoff);
         put(&mut m[at(Sec::NameExt)], &slots);
         put(&mut m[at(Sec::Exts)], as_bytes(&table));
         let f: Vec<u64> =
-            [n, d, u, stored.len(), event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
+            [n, d, u, stored_len, event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
         m[..HDR].copy_from_slice(&header(MAGIC, &f));
         Index::from_map(m.make_read_only().unwrap()).unwrap()
     }
@@ -1327,13 +1450,64 @@ fn bits_len(len: usize, w: u32) -> usize {
     (len * w as usize).div_ceil(8) + 8
 }
 
-/// Write `v` into zeroed `out` as `Bits` of width `w`.
 fn put_bits(out: &mut [u8], v: impl Iterator<Item = u32>, w: u32) {
+    if w == 0 {
+        return;
+    }
     for (i, x) in v.enumerate() {
         let b = i * w as usize;
         let o: &mut [u8; 8] = (&mut out[b / 8..][..8]).try_into().unwrap();
         *o = (u64::from_le_bytes(*o) | (x as u64) << (b % 8)).to_le_bytes();
     }
+}
+
+fn put_bits_par(out: &mut [u8], v: &[u32], w: u32) {
+    if w == 0 || v.is_empty() {
+        return;
+    }
+    const ITEMS: usize = 64 * 256;
+    let chunk_bytes = (ITEMS * w as usize) / 8;
+    let total = bits_len(v.len(), w);
+    out[..total].par_chunks_mut(chunk_bytes).zip(v.par_chunks(ITEMS)).for_each(|(dst, src)| {
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        let mut at = 0usize;
+        for &x in src {
+            acc |= (x as u64) << bits;
+            bits += w;
+            if bits >= 64 {
+                dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+                at += 8;
+                bits -= 64;
+                acc = if bits == 0 { 0 } else { (x as u64) >> (w - bits) };
+            }
+        }
+        if bits > 0 {
+            dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+        }
+    });
+}
+
+fn put_bits_par_u8(out: &mut [u8], v: &[u8], w: u32) {
+    if w == 0 || v.is_empty() {
+        return;
+    }
+    const ITEMS: usize = 64 * 512;
+    let chunk_bytes = (ITEMS * w as usize) / 8;
+    let total = bits_len(v.len(), w);
+    out[..total].par_chunks_mut(chunk_bytes).zip(v.par_chunks(ITEMS)).for_each(|(dst, src)| {
+        if w == 4 {
+            let pairs = src.len() / 2;
+            for j in 0..pairs {
+                dst[j] = (src[j * 2] & 0xf) | ((src[j * 2 + 1] & 0xf) << 4);
+            }
+            if src.len() & 1 != 0 {
+                dst[pairs] = src[pairs * 2] & 0xf;
+            }
+        } else {
+            put_bits(dst, src.iter().map(|&x| x as u32), w);
+        }
+    });
 }
 
 /// Values in runs of 64, each run as its minimum plus every value's excess
@@ -1363,21 +1537,77 @@ impl Runs<'_> {
     }
 }
 
-/// Each run's minimum and width (see `Runs`).
 fn run_shapes(v: &[u32]) -> Vec<(u32, u32)> {
     let shape = |c: &[u32]| c.iter().fold((u32::MAX, 0), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-    v.chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect()
+    if v.len() < 4096 {
+        return v.chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect();
+    }
+    v.par_chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect()
 }
 
-/// Write `v` into zeroed `out` as `Runs` of these `run_shapes`.
-fn put_runs(out: &mut [u8], v: &[u32], shapes: &[(u32, u32)]) {
-    let mut at = shapes.len() + 1;
-    for (r, (c, &(lo, w))) in v.chunks(64).zip(shapes).enumerate() {
-        out[r * 8..][..8].copy_from_slice(&(lo as u64 | (at as u64) << 32).to_le_bytes());
-        put_bits(&mut out[at * 8..], c.iter().map(|&x| x - lo), w);
+fn put_runs_par(out: &mut [u8], v: &[u32], shapes: &[(u32, u32)]) {
+    let hdr_words = shapes.len() + 1;
+    let mut offs = Vec::with_capacity(shapes.len() + 1);
+    let mut at = hdr_words;
+    for &(lo, w) in shapes {
+        offs.push((lo, w, at));
         at += w as usize;
     }
     out[shapes.len() * 8 + 4..][..4].copy_from_slice(&(at as u32).to_le_bytes());
+    let (hdr, body) = out.split_at_mut(hdr_words * 8);
+    if shapes.len() < 256 {
+        for (r, (c, &(lo, w, pos))) in v.chunks(64).zip(&offs).enumerate() {
+            hdr[r * 8..][..8].copy_from_slice(&(lo as u64 | (pos as u64) << 32).to_le_bytes());
+            put_bits(&mut body[(pos - hdr_words) * 8..], c.iter().map(|&x| x - lo), w);
+        }
+        return;
+    }
+    const RUNS_CHUNK: usize = 256;
+    let mut work: Vec<(usize, usize, &mut [u8], &mut [u8])> = Vec::new();
+    let mut rem_hdr = &mut hdr[..shapes.len() * 8];
+    let mut rem_body = body;
+    let mut cur_word = hdr_words;
+    let mut r = 0;
+    while r < shapes.len() {
+        let end_r = (r + RUNS_CHUNK).min(shapes.len());
+        let end_word = if end_r < shapes.len() { offs[end_r].2 } else { at };
+        let (h_mine, h_tail) = rem_hdr.split_at_mut((end_r - r) * 8);
+        let (b_mine, b_tail) = rem_body.split_at_mut((end_word - cur_word) * 8);
+        work.push((r, end_r, h_mine, b_mine));
+        rem_hdr = h_tail;
+        rem_body = b_tail;
+        cur_word = end_word;
+        r = end_r;
+    }
+    work.into_par_iter().for_each(|(a, b, h_dst, b_dst)| {
+        let base_word = offs[a].2;
+        for r in a..b {
+            let (lo, w, pos) = offs[r];
+            h_dst[(r - a) * 8..][..8].copy_from_slice(&(lo as u64 | (pos as u64) << 32).to_le_bytes());
+            if w == 0 {
+                continue;
+            }
+            let c = &v[r * 64..(r * 64 + 64).min(v.len())];
+            let dst = &mut b_dst[(pos - base_word) * 8..];
+            let mut acc = 0u64;
+            let mut bits = 0u32;
+            let mut at = 0usize;
+            for &x in c {
+                let d = (x - lo) as u64;
+                acc |= d << bits;
+                bits += w;
+                if bits >= 64 {
+                    dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+                    at += 8;
+                    bits -= 64;
+                    acc = if bits == 0 { 0 } else { d >> (w - bits) };
+                }
+            }
+            if bits > 0 {
+                dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+            }
+        }
+    });
 }
 
 /// Entries per `Zone`.
@@ -1399,6 +1629,7 @@ pub struct Zone {
 
 pub(crate) fn zones(kind: &[u8], size: &[u32], mtime: &[u32]) -> Vec<Zone> {
     (0..kind.len().div_ceil(ZONE))
+        .into_par_iter()
         .map(|z| {
             let r = z * ZONE..((z + 1) * ZONE).min(kind.len());
             Zone {
@@ -1409,6 +1640,23 @@ pub(crate) fn zones(kind: &[u8], size: &[u32], mtime: &[u32]) -> Vec<Zone> {
             }
         })
         .collect()
+}
+
+#[inline]
+fn fast_hash(bytes: &[u8]) -> u64 {
+    let mut h = (bytes.len() as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        let w = u64::from_le_bytes(c.try_into().unwrap());
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        let mut w = [0u8; 8];
+        w[..rem.len()].copy_from_slice(rem);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    h ^ (h >> 33)
 }
 
 /// Sizes in 4 bytes: exact below 2 GiB, 2 MiB granularity above.
