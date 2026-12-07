@@ -160,7 +160,10 @@ pub(super) fn list_fd(fd: i32, l: &mut Listing) {
                     None => (
                         match d_type {
                             libc::DT_REG => KIND_FILE,
-                            libc::DT_DIR => KIND_DIR,
+                            libc::DT_DIR => {
+                                let h = *here.get_or_insert_with(|| stat_at(fd, c"", libc::AT_EMPTY_PATH));
+                                if h.is_some() { KIND_DIR } else { KIND_DIR | FLAG_MOUNT }
+                            }
                             libc::DT_LNK => KIND_LINK,
                             _ => KIND_OTHER,
                         },

@@ -91,6 +91,7 @@ pub struct Index {
     plan: std::sync::OnceLock<MemoPlan>,
     class_counts: [std::sync::atomic::AtomicU32; CLASSES],
     double_counts: [std::sync::atomic::AtomicU32; CLASSES],
+    counts: std::sync::OnceLock<[[u32; CLASSES]; 2]>,
     top_prior: std::sync::OnceLock<i8>,
     max_mtime: std::sync::OnceLock<u32>,
     dir_names: std::sync::OnceLock<Vec<u64>>,
@@ -512,6 +513,18 @@ impl Index {
     /// is set when name `k` has the property.
     pub fn bitmap(&self, b: usize) -> &[u64] {
         &self.name_bits()[b * self.words..][..self.words]
+    }
+
+    pub fn class_counts(&self) -> &[u32; CLASSES] {
+        &self.all_counts()[0]
+    }
+
+    pub fn double_counts(&self) -> &[u32; CLASSES] {
+        &self.all_counts()[1]
+    }
+
+    fn all_counts(&self) -> &[[u32; CLASSES]; 2] {
+        self.counts.get_or_init(|| [std::array::from_fn(|c| self.class_count(c)), std::array::from_fn(|c| self.double_count(c))])
     }
 
     #[inline]
@@ -1226,6 +1239,7 @@ impl Index {
             plan: std::sync::OnceLock::new(),
             class_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
             double_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
+            counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
             max_mtime: std::sync::OnceLock::new(),
             dir_names: std::sync::OnceLock::new(),
@@ -1898,12 +1912,14 @@ mod tests {
         assert!(idx.holding(b"home").is_empty());
         assert!(idx.holding(b"missing.txt").is_empty());
 
-        // Lazy class_count / double_count match raw bitmap popcounts.
+        // Lazy class_count / double_count and aggregate accessors match raw bitmap popcounts.
         for c in 0..CLASSES {
             let expected: u32 = idx.bitmap(BM_FIRST + c).iter().zip(idx.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum();
             assert_eq!(idx.class_count(c), expected);
+            assert_eq!(idx.class_counts()[c], expected);
             let expected_dbl: u32 = idx.bitmap(BM_DOUBLE + c).iter().map(|w| w.count_ones()).sum();
             assert_eq!(idx.double_count(c), expected_dbl);
+            assert_eq!(idx.double_counts()[c], expected_dbl);
         }
 
         // max_mtime, dir_names, name_prior, and by_key invariants.

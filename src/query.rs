@@ -4904,6 +4904,19 @@ mod tests {
 
     #[test]
     fn folded_and_fuzzy_masked_match_scalar() {
+        let scalar_fuzzy = |name: &[u8], q: &[u8]| -> Option<i32> {
+            if let Some(s) = prefix_score(name, q, FULL) {
+                return Some(s);
+            }
+            let mut end = 0;
+            let mut from = 0;
+            for &c in q {
+                end = from + find_folded(&name[from..], c)?;
+                from = end + 1;
+            }
+            let next = |k: usize, from: usize, to: usize| Some(from + find_folded(&name[from..=to], q[k])?);
+            fuzzy_from(name, q, FULL, end, next, |k, to| rfind_folded(&name[..to], q[k]))
+        };
         let names: &[&[u8]] = &[
             b"a",
             b"Report_2024.pdf",
@@ -4912,19 +4925,16 @@ mod tests {
             b"0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz",
             "日本語_report_2024.txt".as_bytes(),
         ];
-        let queries: &[&[u8]] = &[b"a", b"re", b"rep", b"report", b"2024", b"cfn", b"git", b"xyz", "日本".as_bytes()];
+        let queries: &[&[u8]] = &[b"a", b"re", b"rep", b"report", b"2024", b"cfn", b"git", b"xyz", b"port", "日本".as_bytes()];
         for &name in names {
-            if name.len() > 64 {
-                continue;
-            }
+            assert!(name.len() <= 64);
             let mut src = [0u8; 64];
             src[..name.len()].copy_from_slice(name);
             let f = Folded::new(&src, name.len());
             for &q in queries {
-                let expected = fuzzy_score(name, q);
-                let got = fuzzy_masked(name, &src, q, FULL);
+                let expected = scalar_fuzzy(name, q);
+                let got = if let Some(s) = prefix_score(name, q, FULL) { Some(s) } else { fuzzy_masked(name, &src, q, FULL) };
                 assert_eq!(got, expected, "name={:?} q={:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(q));
-                // Verify Folded::eq_mask matches byte-by-byte ASCII folding.
                 if let Some(&ch) = q.first() {
                     let mut exp_mask = 0u64;
                     let mut exp_digits = 0u64;
@@ -4945,40 +4955,31 @@ mod tests {
 
     #[test]
     fn one_edit_deep_and_k2_match_edits() {
-        let cases: &[(&[u8], &[u8])] = &[
-            (b"report_2024.pdf", b"reprot"),
-            (b"report_2024.pdf", b"xeport"),
-            (b"report_2024.pdf", b"rport"),
-            (b"report_2024.pdf", b"repxort"),
-            (b"report_2024.pdf", b"report"),
-            (b".config_file", b"conifg"),
-            (b"my report file", b"reprot"),
-            (b"report_2024.pdf", b"repotx24"),
-            (b"totally_unrelated_name.rs", b"reprot"),
-            (b"a_very_long_filename_with_many_segments_0123456789_report_final", b"reprot"),
+        let cases: &[(&[u8], &[u8], Option<usize>)] = &[
+            (b"report_2024.pdf", b"reprot", Some(6)),
+            (b"report_2024.pdf", b"xeport", Some(6)),
+            (b"report_2024.pdf", b"rport", Some(6)),
+            (b"report_2024.pdf", b"repxort", Some(6)),
+            (b"report_2024.pdf", b"report", None),
+            (b"hat_18.txt", b"hat_98", None),
+            (b"report_2024.pdf", b"repotx24", None),
+            (b"totally_unrelated_name.rs", b"reprot", None),
         ];
-        for &(name, q) in cases {
+        for &(name, q, exp_end) in cases {
             let n = name.len().min(63);
             let mut src = [0u8; 64];
             src[..n].copy_from_slice(&name[..n]);
             let f = Folded::new(&src, n);
-            let mut starts = 0u64;
-            let mut editable = 0u64;
-            for i in 0..n {
-                if i == 0 || matches!(name[i - 1], b'_' | b'-' | b'.' | b' ') {
-                    starts |= 1 << i;
-                }
-                if !name[i].is_ascii_digit() {
-                    editable |= 1 << i;
-                }
-            }
-            let expected_1 = edits(&f, q, starts, editable, n, 1);
+            let editable = f.valid & !f.digits();
+            let expected_1 = edits(&f, q, 1u64, editable, n, 1).map(|(_, e)| e);
             let got_1 = one_edit_deep(&name[..n], q);
-            if expected_1.is_none() {
-                assert!(got_1.is_none(), "false positive one_edit_deep name={name:?} q={q:?}");
-            }
-            let _ = edits(&f, q, starts, editable, n, 2);
+            assert_eq!(got_1, expected_1, "one_edit_deep vs edits mismatch name={name:?} q={q:?}");
+            assert_eq!(got_1, exp_end, "unexpected endpoint name={name:?} q={q:?}");
         }
+        assert!(deep_typo_score(b"report24.pdf", None, false, b"repotx24", 2).is_some());
+        assert!(deep_typo_score(b"report_2024.pdf", None, false, b"xxport", 2).is_some());
+        assert!(deep_typo_score(b"totally_unrelated.rs", None, false, b"repotx24", 2).is_none());
+        assert!(deep_typo_score(b"my report24.pdf", None, true, b"repotx24", 2).is_some());
     }
 
     #[test]
