@@ -744,16 +744,16 @@ mod tests {
         brx.recv_timeout(Duration::from_secs(5)).unwrap();
         std::fs::write(root.join("b/d/x"), "x").unwrap();
         assert!(until(&brx, &[(&p("b/d"), 0)]).contains_key(&p("b/d")));
-        std::fs::write(root.join("c/y"), "x").unwrap();
-        // A folder that only shares the journal's name is watched as any other.
+        // A folder that only shares the journal's name is watched as any
+        // other: its parent's event arrives once its watch is placed.
         std::fs::create_dir(root.join("c/fsearch-events")).unwrap();
-        until(&arx, &[(&p("c"), 0)]);
+        let first = until(&arx, &[(&p("b/d"), 0), (&p("c"), 0)]);
         std::fs::write(root.join("c/fsearch-events/z"), "x").unwrap();
-        let got = until(&arx, &[(&p("b/d"), 0), (&p("c"), 0), (&p("c/fsearch-events"), 0)]);
+        let then = until(&arx, &[(&p("c/fsearch-events"), 0)]);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(got.contains_key(&p("c")));
-        assert!(got.contains_key(&p("c/fsearch-events")), "a folder named like the journal went unwatched");
-        assert!(!got.contains_key(&p("b")), "an owner heard another owner's journal");
+        assert!(first.contains_key(&p("c")));
+        assert!(then.contains_key(&p("c/fsearch-events")), "a folder named like the journal went unwatched");
+        assert!(!first.contains_key(&p("b")) && !then.contains_key(&p("b")), "an owner heard another owner's journal");
     }
 
     /// A follower that can't watch the data dir still reads the journal.
