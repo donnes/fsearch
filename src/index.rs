@@ -89,7 +89,8 @@ pub struct Index {
     pub synced_at: u32,
     off: [usize; NSEC],
     plan: std::sync::OnceLock<MemoPlan>,
-    counts: std::sync::OnceLock<[[u32; CLASSES]; 2]>,
+    class_counts: [std::sync::atomic::AtomicU32; CLASSES],
+    double_counts: [std::sync::atomic::AtomicU32; CLASSES],
     top_prior: std::sync::OnceLock<i8>,
     max_mtime: std::sync::OnceLock<u32>,
     dir_names: std::sync::OnceLock<Vec<u64>>,
@@ -510,49 +511,71 @@ impl Index {
         &self.name_bits()[b * self.words..][..self.words]
     }
 
-    /// How many names have each char class: a query checks rare ones first.
-    pub fn class_counts(&self) -> &[u32; CLASSES] {
-        &self.counts()[0]
-    }
-
-    /// How many names have each char class at least twice.
-    pub fn double_counts(&self) -> &[u32; CLASSES] {
-        &self.counts()[1]
-    }
-
-    fn counts(&self) -> &[[u32; CLASSES]; 2] {
-        self.counts.get_or_init(|| {
+    #[inline]
+    pub fn class_count(&self, c: usize) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = self.class_counts[c].load(Relaxed);
+        if v != u32::MAX {
+            return v;
+        }
+        let n = {
             #[cfg(target_arch = "x86_64")]
             if std::arch::is_x86_feature_detected!("popcnt") {
-                return unsafe { self.counts_popcnt() };
+                unsafe { self.count_union_popcnt(c) }
+            } else {
+                self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()
             }
-            let count = |b: &[u64]| b.iter().map(|x| x.count_ones()).sum();
-            [
-                std::array::from_fn(|c| self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()),
-                std::array::from_fn(|c| count(self.bitmap(BM_DOUBLE + c))),
-            ]
-        })
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()
+            }
+        };
+        self.class_counts[c].store(n, Relaxed);
+        n
+    }
+
+    #[inline]
+    pub fn double_count(&self, c: usize) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = self.double_counts[c].load(Relaxed);
+        if v != u32::MAX {
+            return v;
+        }
+        let n = {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                unsafe { self.count_single_popcnt(BM_DOUBLE + c) }
+            } else {
+                self.bitmap(BM_DOUBLE + c).iter().map(|x| x.count_ones()).sum()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.bitmap(BM_DOUBLE + c).iter().map(|x| x.count_ones()).sum()
+            }
+        };
+        self.double_counts[c].store(n, Relaxed);
+        n
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "popcnt")]
-    unsafe fn counts_popcnt(&self) -> [[u32; CLASSES]; 2] {
-        let mut c0 = [0u32; CLASSES];
-        let mut c1 = [0u32; CLASSES];
-        for c in 0..CLASSES {
-            let (a, b) = (self.bitmap(BM_FIRST + c), self.bitmap(BM_SECOND + c));
-            let mut s = 0u32;
-            for (&x, &y) in a.iter().zip(b) {
-                s += (x | y).count_ones();
-            }
-            c0[c] = s;
-            let mut d = 0u32;
-            for &x in self.bitmap(BM_DOUBLE + c) {
-                d += x.count_ones();
-            }
-            c1[c] = d;
+    unsafe fn count_union_popcnt(&self, c: usize) -> u32 {
+        let (a, b) = (self.bitmap(BM_FIRST + c), self.bitmap(BM_SECOND + c));
+        let mut s = 0u32;
+        for (&x, &y) in a.iter().zip(b) {
+            s += (x | y).count_ones();
         }
-        [c0, c1]
+        s
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn count_single_popcnt(&self, bm: usize) -> u32 {
+        let mut s = 0u32;
+        for &x in self.bitmap(bm) {
+            s += x.count_ones();
+        }
+        s
     }
 
     /// The highest `name_prior`.
@@ -1078,7 +1101,8 @@ impl Index {
             off,
             map,
             plan: std::sync::OnceLock::new(),
-            counts: std::sync::OnceLock::new(),
+            class_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
+            double_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
             top_prior: std::sync::OnceLock::new(),
             max_mtime: std::sync::OnceLock::new(),
             dir_names: std::sync::OnceLock::new(),
@@ -1117,16 +1141,17 @@ impl Index {
     }
 
     pub fn prefault(&self) {
+        let start = self.off[Sec::NameBits as usize];
+        let end = self.off[Sec::Size as usize];
         let mut sum = 0u8;
-        for s in [Sec::NameBits, Sec::NameBase, Sec::NameOff, Sec::Names, Sec::EntName, Sec::Kind, Sec::Parent, Sec::ParentRank, Sec::ParentMap] {
-            let start = self.off[s as usize];
-            let end = self.off.get(s as usize + 1).copied().unwrap_or(self.map.len());
-            for i in (start..end).step_by(16 * 1024) {
-                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
-            }
+        for i in (start..end).step_by(16 * 1024) {
+            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
         }
         std::hint::black_box(sum);
-        self.class_counts();
+        for c in 0..CLASSES {
+            self.class_count(c);
+            self.double_count(c);
+        }
         self.top_prior();
         self.max_mtime();
         self.by_key();

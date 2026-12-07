@@ -167,15 +167,12 @@ impl<'a> TokenBits<'a> {
     fn new(idx: &'a Index, t: &Token) -> TokenBits<'a> {
         let class = |b: u8| char_bit(b).trailing_zeros() as usize;
         let pair = |c: usize| [idx.bitmap(BM_FIRST + c), idx.bitmap(BM_SECOND + c)];
-        let (counts, doubles) = (idx.class_counts(), idx.double_counts());
-        // The classes, and the classes the token has twice (which a name
-        // needs twice too), rarest first.
         let twice = crate::index::doubled(&t.text);
         let mut classes: Vec<(u32, [&[u64]; 2], bool, bool)> = (0..CLASSES)
             .filter(|&c| t.mask & (1 << c) != 0)
-            .map(|c| (counts[c], pair(c), t.loose() & (1 << c) != 0, t.rest & (1 << c) != 0))
+            .map(|c| (idx.class_count(c), pair(c), t.loose() & (1 << c) != 0, t.rest & (1 << c) != 0))
             .collect();
-        classes.extend((0..CLASSES).filter(|&c| twice & (1 << c) != 0).map(|c| (doubles[c], [idx.bitmap(BM_DOUBLE + c); 2], true, false)));
+        classes.extend((0..CLASSES).filter(|&c| twice & (1 << c) != 0).map(|c| (idx.double_count(c), [idx.bitmap(BM_DOUBLE + c); 2], true, false)));
         classes.sort_by_key(|x| x.0);
         let first = |b: u8| idx.bitmap(BM_FIRST + class(b));
         let start = |b: u8| [idx.bitmap(BM_START + crate::index::start_hash(b)), first(b)];
@@ -2351,8 +2348,7 @@ impl Searcher<'_> {
             return None;
         }
         let (idx, u) = (&self.live.base, self.live.base.u as f64);
-        let counts = idx.class_counts();
-        let est = (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * counts[c] as f64 / u);
+        let est = (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * idx.class_count(c) as f64 / u);
         if est >= RANKED_MIN {
             return Some((t, false));
         }
@@ -3598,8 +3594,8 @@ impl Searcher<'_> {
         // try. Then the words the guess put not far past the limit, by the
         // name bitmaps (every 64th word of them, or a scope's all): letters
         // that go together fool it ("bubble" fits 2.6k names, not 58k).
-        let (counts, u) = (idx.class_counts(), idx.u as f64);
-        let guess: Vec<f64> = pos.iter().map(|t| (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * counts[c] as f64 / u)).collect();
+        let u = idx.u as f64;
+        let guess: Vec<f64> = pos.iter().map(|t| (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * idx.class_count(c) as f64 / u)).collect();
         let fits = |t: &Token| {
             let tb = TokenBits::new(idx, t);
             let words = (0..idx.words).step_by(if scope.is_some() { 1 } else { 64 }).filter(|&w| within(w) != 0);

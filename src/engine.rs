@@ -378,10 +378,15 @@ impl Engine {
                 }
             }
             if let Some(l) = s.live.read().unwrap().as_ref() {
-                l.base.prefault();
                 if let Some(z) = walk::LAZY.get() {
                     z.seed(&l.base);
                 }
+            }
+            if replay.is_some() {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            if let Some(l) = s.live.read().unwrap().as_ref() {
+                l.base.prefault();
             }
             if owner {
                 rescan_unskipped(&s);
