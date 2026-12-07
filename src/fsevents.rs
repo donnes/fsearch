@@ -154,8 +154,9 @@ impl Drop for Stream {
 
 /// Watch `/` from `since` (an event id). Batches of directory-level events,
 /// stamped with `stream`, arrive on `tx` until the returned stream is
-/// dropped. `ours` (the data dir) always passes the skip filter.
-pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
+/// dropped. `ours` (the data dir) always passes the skip filter. Owner or
+/// not, every process reads fseventsd's one history.
+pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], _owner: bool) -> Stream {
     let a = api();
     unsafe {
         let root = (a.string)(std::ptr::null(), c"/".as_ptr(), 0x0800_0100);

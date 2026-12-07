@@ -611,7 +611,7 @@ impl Shared {
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
+        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours, self.owner());
         *self.stream.lock().unwrap() = Some(new);
     }
 
@@ -657,6 +657,15 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
     }
     s.owner.store(true, Ordering::Relaxed);
     log("took over the index from a previous owner");
+    // On Linux a follower tails the owner's journal: watching home now
+    // from its last applied event, it relists what nobody heard meanwhile.
+    #[cfg(target_os = "linux")]
+    {
+        let applied = s.live.read().unwrap().as_ref().map(|l| l.event_id);
+        if let Some(id) = applied {
+            s.watch(id);
+        }
+    }
     *s.content.write().unwrap() = Content::open(s.dir.join("content"));
     rescan_unskipped(s);
     start_content(s);
@@ -1730,7 +1739,7 @@ mod tests {
     }
 
     /// An owner over `idx`, for driving the apply loop without a stream
-    /// (nothing here calls `watch`).
+    /// (only a takeover on Linux calls `watch`).
     fn owner(d: &Path, idx: Index) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
@@ -2027,7 +2036,9 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("f.txt"), "x").unwrap();
         std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
-        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        // On Linux taking over starts watching, which relists: with a
+        // `synced_at` far ahead, that finds nothing.
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, u32::MAX, b"/h"));
         s.owner.store(false, Ordering::Relaxed);
         let looping = s.clone();
         std::thread::spawn(move || apply_loop(&looping, rx));
