@@ -3966,41 +3966,111 @@ fn defined_at(hay: &[u8], p: usize, len: usize) -> bool {
     re.is_match(&hay[line..p])
 }
 
-/// The first place at or after `from` where `hay` holds `needle` (lower
-/// case) in either case; `pair` are two positions of rare bytes in it, the
-/// ones checked first.
-fn find_folded(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> Option<usize> {
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn find_folded_avx2(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> Option<usize> {
+    use std::arch::x86_64::*;
     let k = needle.len();
     let last = hay.len().checked_sub(k)?;
     let at = |c: usize| hay[c..c + k].iter().zip(needle).all(|(&x, &y)| fold(x) == y);
-    #[cfg(not(target_arch = "aarch64"))]
-    let (i, _) = (from, pair);
-    #[cfg(target_arch = "aarch64")]
     let mut i = from;
-    #[cfg(target_arch = "aarch64")]
-    // Safety: every load reads 16 bytes at i + pair.1 at most, and the loop
-    // keeps i + 16 <= last + 1, so they end by hay.len().
+    let (c1, c2) = (needle[pair.0], needle[pair.1]);
+    let m1 = _mm256_set1_epi8(if c1.is_ascii_lowercase() { 0x20 } else { 0 });
+    let m2 = _mm256_set1_epi8(if c2.is_ascii_lowercase() { 0x20 } else { 0 });
+    let v1 = _mm256_set1_epi8(c1 as i8);
+    let v2 = _mm256_set1_epi8(c2 as i8);
+    while i + 32 <= last + 1 {
+        let p = unsafe { hay.as_ptr().add(i) };
+        let a = _mm256_or_si256(unsafe { _mm256_loadu_si256(p.add(pair.0).cast()) }, m1);
+        let b = _mm256_or_si256(unsafe { _mm256_loadu_si256(p.add(pair.1).cast()) }, m2);
+        let eq = _mm256_and_si256(_mm256_cmpeq_epi8(a, v1), _mm256_cmpeq_epi8(b, v2));
+        let mut bits = _mm256_movemask_epi8(eq) as u32;
+        while bits != 0 {
+            let c = i + bits.trailing_zeros() as usize;
+            if at(c) {
+                return Some(c);
+            }
+            bits &= bits - 1;
+        }
+        i += 32;
+    }
+    find_folded_sse2(hay, i, needle, pair)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn find_folded_sse2(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> Option<usize> {
+    use std::arch::x86_64::*;
+    let k = needle.len();
+    let last = hay.len().checked_sub(k)?;
+    let at = |c: usize| hay[c..c + k].iter().zip(needle).all(|(&x, &y)| fold(x) == y);
+    let mut i = from;
     unsafe {
-        use std::arch::aarch64::*;
         let (c1, c2) = (needle[pair.0], needle[pair.1]);
-        let case = |c: u8| vdupq_n_u8(if c.is_ascii_lowercase() { 0x20 } else { 0 });
-        let (v1, v2, m1, m2) = (vdupq_n_u8(c1), vdupq_n_u8(c2), case(c1), case(c2));
+        let m1 = _mm_set1_epi8(if c1.is_ascii_lowercase() { 0x20 } else { 0 });
+        let m2 = _mm_set1_epi8(if c2.is_ascii_lowercase() { 0x20 } else { 0 });
+        let v1 = _mm_set1_epi8(c1 as i8);
+        let v2 = _mm_set1_epi8(c2 as i8);
         while i + 16 <= last + 1 {
             let p = hay.as_ptr().add(i);
-            let eq = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p.add(pair.0)), m1), v1), vceqq_u8(vorrq_u8(vld1q_u8(p.add(pair.1)), m2), v2));
-            // Four bits per byte lane.
-            let mut bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq))));
+            let a = _mm_or_si128(_mm_loadu_si128(p.add(pair.0).cast()), m1);
+            let b = _mm_or_si128(_mm_loadu_si128(p.add(pair.1).cast()), m2);
+            let eq = _mm_and_si128(_mm_cmpeq_epi8(a, v1), _mm_cmpeq_epi8(b, v2));
+            let mut bits = _mm_movemask_epi8(eq) as u32;
             while bits != 0 {
-                let c = i + (bits.trailing_zeros() / 4) as usize;
+                let c = i + bits.trailing_zeros() as usize;
                 if at(c) {
                     return Some(c);
                 }
-                bits &= !(0xF << ((c - i) * 4));
+                bits &= bits - 1;
             }
             i += 16;
         }
     }
     (i..=last).find(|&c| at(c))
+}
+
+fn find_folded(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { find_folded_avx2(hay, from, needle, pair) };
+        }
+        return find_folded_sse2(hay, from, needle, pair);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let k = needle.len();
+        let last = hay.len().checked_sub(k)?;
+        let at = |c: usize| hay[c..c + k].iter().zip(needle).all(|(&x, &y)| fold(x) == y);
+        #[cfg(not(target_arch = "aarch64"))]
+        let (i, _) = (from, pair);
+        #[cfg(target_arch = "aarch64")]
+        let mut i = from;
+        #[cfg(target_arch = "aarch64")]
+        // Safety: every load reads 16 bytes at i + pair.1 at most, and the loop
+        // keeps i + 16 <= last + 1, so they end by hay.len().
+        unsafe {
+            use std::arch::aarch64::*;
+            let (c1, c2) = (needle[pair.0], needle[pair.1]);
+            let case = |c: u8| vdupq_n_u8(if c.is_ascii_lowercase() { 0x20 } else { 0 });
+            let (v1, v2, m1, m2) = (vdupq_n_u8(c1), vdupq_n_u8(c2), case(c1), case(c2));
+            while i + 16 <= last + 1 {
+                let p = hay.as_ptr().add(i);
+                let eq = vandq_u8(vceqq_u8(vorrq_u8(vld1q_u8(p.add(pair.0)), m1), v1), vceqq_u8(vorrq_u8(vld1q_u8(p.add(pair.1)), m2), v2));
+                // Four bits per byte lane.
+                let mut bits = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq))));
+                while bits != 0 {
+                    let c = i + (bits.trailing_zeros() / 4) as usize;
+                    if at(c) {
+                        return Some(c);
+                    }
+                    bits &= !(0xF << ((c - i) * 4));
+                }
+                i += 16;
+            }
+        }
+        (i..=last).find(|&c| at(c))
+    }
 }
 
 /// A trigram query: which docs could possibly match.
