@@ -91,6 +91,8 @@ pub struct Index {
     plan: std::sync::OnceLock<MemoPlan>,
     counts: std::sync::OnceLock<[[u32; CLASSES]; 2]>,
     top_prior: std::sync::OnceLock<i8>,
+    max_mtime: std::sync::OnceLock<u32>,
+    dir_names: std::sync::OnceLock<Vec<u64>>,
     by_key: std::sync::OnceLock<ByKey>,
 }
 
@@ -284,12 +286,19 @@ fn unpack_into(p: &[u8], v: &mut Vec<u8>) -> usize {
         }
         let pairs = k / 2;
         v.reserve(k);
-        for &b in &p[i..i + pairs] {
-            v.extend_from_slice(&table[b as usize]);
+        let dst = v.spare_capacity_mut();
+        for (j, &b) in p[i..i + pairs].iter().enumerate() {
+            let pair = table[b as usize];
+            dst[j * 2].write(pair[0]);
+            dst[j * 2 + 1].write(pair[1]);
         }
+        let mut written = pairs * 2;
         if k & 1 != 0 {
-            v.push(table[p[i + pairs] as usize][0]);
+            dst[written].write(table[p[i + pairs] as usize][0]);
+            written += 1;
         }
+        // Safety: we reserved at least `k == written` bytes and initialized `dst[..written]`.
+        unsafe { v.set_len(v.len() + written) };
         i += k.div_ceil(2);
     }
     let n = v.len();
@@ -450,9 +459,16 @@ impl Index {
     sec!(dir_prior, Sec::DirPrior, i8, d);
     runs!(dir_parent, Sec::DirParent);
 
-    /// Every dir's entry, for walks over many.
     pub fn dir_entries(&self) -> Runs<'_> {
         self.runs(Sec::DirEntry)
+    }
+
+    pub fn runs_dir_start(&self) -> Runs<'_> {
+        self.runs(Sec::DirStart)
+    }
+
+    pub fn runs_dir_len(&self) -> Runs<'_> {
+        self.runs(Sec::DirLen)
     }
 
     /// Every dir's parent, for walks over many.
@@ -506,6 +522,10 @@ impl Index {
 
     fn counts(&self) -> &[[u32; CLASSES]; 2] {
         self.counts.get_or_init(|| {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                return unsafe { self.counts_popcnt() };
+            }
             let count = |b: &[u64]| b.iter().map(|x| x.count_ones()).sum();
             [
                 std::array::from_fn(|c| self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()),
@@ -514,12 +534,48 @@ impl Index {
         })
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn counts_popcnt(&self) -> [[u32; CLASSES]; 2] {
+        let mut c0 = [0u32; CLASSES];
+        let mut c1 = [0u32; CLASSES];
+        for c in 0..CLASSES {
+            let (a, b) = (self.bitmap(BM_FIRST + c), self.bitmap(BM_SECOND + c));
+            let mut s = 0u32;
+            for (&x, &y) in a.iter().zip(b) {
+                s += (x | y).count_ones();
+            }
+            c0[c] = s;
+            let mut d = 0u32;
+            for &x in self.bitmap(BM_DOUBLE + c) {
+                d += x.count_ones();
+            }
+            c1[c] = d;
+        }
+        [c0, c1]
+    }
+
     /// The highest `name_prior`.
     pub fn top_prior(&self) -> i8 {
         *self.top_prior.get_or_init(|| self.name_prior().iter().copied().max().unwrap_or(0))
     }
 
-    /// The names with the highest keys (see `ByKey`).
+    pub fn max_mtime(&self) -> u32 {
+        *self.max_mtime.get_or_init(|| self.zones().iter().map(|z| z.max_mtime).max().unwrap_or(0))
+    }
+
+    pub fn dir_names(&self) -> &[u64] {
+        self.dir_names.get_or_init(|| {
+            let mut bits = vec![0u64; self.words];
+            let (de, en) = (self.dir_entries(), self.ent_names());
+            for d in 1..self.d {
+                let k = en.get(de.get(d) as usize) as usize;
+                bits[k >> 6] |= 1 << (k & 63);
+            }
+            bits
+        })
+    }
+
     pub fn by_key(&self) -> &ByKey {
         self.by_key.get_or_init(|| {
             const WANT: usize = 1 << 14;
@@ -528,22 +584,30 @@ impl Index {
             for x in info {
                 count[(x.key as i32 + 128) as usize] += 1;
             }
-            // The lowest key such that all names at or above it fit.
             let (mut cover, mut n) = (i8::MAX as i32 + 1, 0);
             while cover > i8::MIN as i32 && n + count[(cover - 1 + 128) as usize] <= WANT {
                 cover -= 1;
                 n += count[(cover + 128) as usize];
             }
-            let (mut list, mut short) = (Vec::new(), vec![Vec::new(); 256]);
+            let mut at = [0usize; 256];
+            let mut acc = 0usize;
+            for key in (cover..=i8::MAX as i32).rev() {
+                let b = (key + 128) as usize;
+                at[b] = acc;
+                acc += count[b];
+            }
+            let mut list = vec![(0i8, 0u32); acc];
+            let mut short = vec![Vec::new(); 256];
             for (k, x) in info.iter().enumerate() {
                 if x.key as i32 >= cover {
-                    list.push((x.key, k as u32));
+                    let b = (x.key as i32 + 128) as usize;
+                    list[at[b]] = (x.key, k as u32);
+                    at[b] += 1;
                 }
                 if x.len as usize <= SHORT || x.stem as usize <= SHORT {
                     short[x.head as usize].push(k as u32);
                 }
             }
-            list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let mut heads = vec![Vec::new(); 256];
             for &(_, k) in &list {
                 heads[info[k as usize].head as usize].push(k);
@@ -690,13 +754,46 @@ impl Index {
         }
     }
 
-    /// The folders holding a regular file called `name`. (A name is stored
-    /// once: its id is found first, then the entries that carry it.)
     pub fn holding(&self, name: &[u8]) -> Vec<Vec<u8>> {
-        let (info, len) = (self.name_info(), NameInfo::of(name, 0).len);
-        let Some(id) = (0..self.u).find(|&k| info[k].len == len && *self.uname(k as u32) == *name) else { return Vec::new() };
+        if self.u == 0 || name.is_empty() {
+            return Vec::new();
+        }
+        let want = NameInfo::of(name, 0);
+        let info = self.name_info();
+        let (a, b) = name.split_at(name.len() / 2);
+        let (ma, mb) = (char_mask(a), char_mask(b));
+        let mut bms: Vec<&[u64]> = Vec::new();
+        bms.push(self.bitmap(BM_START + start_hash(want.head)));
+        for c in 0..CLASSES {
+            if ma & (1 << c) != 0 {
+                bms.push(self.bitmap(BM_FIRST + c));
+            }
+            if mb & (1 << c) != 0 {
+                bms.push(self.bitmap(BM_SECOND + c));
+            }
+        }
+        let mut nbuf = Vec::new();
+        let mut found = None;
+        'outer: for w in 0..self.words {
+            let mut m = !0u64;
+            for bm in &bms {
+                m &= bm[w];
+                if m == 0 {
+                    continue 'outer;
+                }
+            }
+            while m != 0 {
+                let k = w * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if k < self.u && info[k].len == want.len && info[k].head == want.head && self.uname_into(k as u32, &mut nbuf).0 == name {
+                    found = Some(k as u32);
+                    break 'outer;
+                }
+            }
+        }
+        let Some(id) = found else { return Vec::new() };
         let (mut path, mut out) = (Vec::new(), Vec::new());
-        for i in self.ents(id as u32).map(|i| i as usize).filter(|&i| self.kind(i) & 3 == KIND_FILE) {
+        for i in self.ents(id).map(|i| i as usize).filter(|&i| self.kind(i) & 3 == KIND_FILE) {
             self.path(i, &mut path);
             path.truncate(path.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1));
             out.push(path.clone());
@@ -983,6 +1080,8 @@ impl Index {
             plan: std::sync::OnceLock::new(),
             counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
+            max_mtime: std::sync::OnceLock::new(),
+            dir_names: std::sync::OnceLock::new(),
             by_key: std::sync::OnceLock::new(),
         })
     }
@@ -1017,8 +1116,6 @@ impl Index {
         self.map.len()
     }
 
-    /// Fault in the arrays every query scans so the first one is fast; the
-    /// rest (sizes, mtimes, dir tables) page in on demand.
     pub fn prefault(&self) {
         let mut sum = 0u8;
         for s in [Sec::NameBits, Sec::NameBase, Sec::NameOff, Sec::Names, Sec::EntName, Sec::Kind, Sec::Parent, Sec::ParentRank, Sec::ParentMap] {
@@ -1029,10 +1126,9 @@ impl Index {
             }
         }
         std::hint::black_box(sum);
-        // Built here rather than by the first search that needs them (~5
-        // ms each), which after a compaction would be the next keystroke.
         self.class_counts();
         self.top_prior();
+        self.max_mtime();
         self.by_key();
         self.memo_plan();
     }
