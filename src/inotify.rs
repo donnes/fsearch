@@ -1,0 +1,384 @@
+//! Changes on Linux, in the shape fsevents.rs gives the engine: batches of
+//! folder events with ids, from inotify.
+//!
+//! inotify watches one folder at a time and keeps no history, so:
+//! - Every folder under the roots (the user's home) gets a watch, except
+//!   inside churn folders (a folder right in a lazy prefix such as
+//!   ~/.cache, a node_modules, a folder holding a CACHEDIR.TAG). Those are
+//!   watched at their top only, and a change there rescans them whole:
+//!   they hold most of a developer's folders, and every watch counts
+//!   against fs.inotify.max_user_watches, shared by the user's processes.
+//! - Ids are wall-clock nanoseconds, so a save's id compares across
+//!   processes as an FSEvents id does.
+//! - A stream asked to start in the past can't replay what it missed: it
+//!   sends a must-scan-subdirs event on "/" instead, which the engine
+//!   answers by relisting what changed ("history unavailable"). A queue
+//!   overflow is a kernel drop, answered the same way.
+//! - Folders outside the roots are never heard: the relist at launch is
+//!   how their changes are found.
+
+use crate::live::join;
+use crate::walk::{self, LazyDirs};
+use rayon::Scope;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::CString;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, OnceLock};
+
+pub const MUST_SCAN_SUBDIRS: u32 = 0x1;
+pub const USER_DROPPED: u32 = 0x2;
+pub const KERNEL_DROPPED: u32 = 0x4;
+pub const HISTORY_DONE: u32 = 0x10;
+
+pub struct Event {
+    pub path: Vec<u8>,
+    pub flags: u32,
+    pub id: u64,
+    /// Which `watch` delivered it (its `stream` number).
+    pub stream: u32,
+}
+
+/// The folders watched with everything under them: the user's home, set
+/// by `Engine::start`.
+pub static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+
+/// Why folders under the roots go unwatched, while they do.
+static ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn error() -> Option<String> {
+    ERROR.lock().unwrap().clone()
+}
+
+const MASK: u32 = libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_MOVED_FROM
+    | libc::IN_MOVED_TO
+    | libc::IN_MODIFY
+    | libc::IN_ATTRIB
+    | libc::IN_ONLYDIR
+    | libc::IN_DONT_FOLLOW
+    | libc::IN_EXCL_UNLINK;
+
+/// The last id handed out.
+static LAST: AtomicU64 = AtomicU64::new(0);
+
+/// A new id: now, in nanoseconds, and past every id before it.
+fn next_id() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    if LAST.fetch_max(now, Ordering::SeqCst) < now { now } else { LAST.fetch_add(1, Ordering::SeqCst) + 1 }
+}
+
+/// The newest event id: now.
+pub fn current_id() -> u64 {
+    next_id()
+}
+
+fn log(msg: impl AsRef<str>) {
+    eprintln!("{} {}", crate::query::now_secs(), msg.as_ref());
+}
+
+/// A running stream; dropping it stops it.
+pub struct Stream {
+    stop: Arc<OwnedFd>,
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        let one = 1u64;
+        unsafe { libc::write(self.stop.as_raw_fd(), (&raw const one).cast(), 8) };
+    }
+}
+
+/// Watch the roots (and `ours`, the data dir) from `since`. Returns once
+/// every folder is watched; batches of folder events, stamped with `stream`,
+/// arrive on `tx` until the returned stream is dropped.
+pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
+    // Anything but the id `current_id` just handed out asks for history.
+    let replay = since != LAST.load(Ordering::SeqCst);
+    let stop = Arc::new(unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC)) });
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    let mut first = Vec::new();
+    if fd < 0 {
+        let e = format!("inotify: {}; changes show only after a restart", std::io::Error::last_os_error());
+        log(&e);
+        *ERROR.lock().unwrap() = Some(e);
+    } else {
+        let roots = ROOTS.get().cloned().unwrap_or_default();
+        let mut w = Watches {
+            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            dirs: HashMap::new(),
+            wds: BTreeMap::new(),
+            churn: LazyDirs::build(roots.first().map_or(b"/".as_slice(), Vec::as_slice), false),
+        };
+        *ERROR.lock().unwrap() = None;
+        let t = std::time::Instant::now();
+        for root in roots.iter().chain((!roots.iter().any(|r| crate::engine::under(ours, r))).then_some(&ours.to_vec())) {
+            w.add_tree(root);
+        }
+        if !roots.is_empty() {
+            log(format!("watching {} folders in {:.2?}", w.dirs.len(), t.elapsed()));
+        }
+        let (tx, stop) = (tx.clone(), stop.clone());
+        std::thread::Builder::new().name("fsearch-inotify".into()).spawn(move || w.run(&stop, &tx, stream)).expect("spawn");
+    }
+    if replay {
+        first.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
+    }
+    first.push(Event { path: b"/".to_vec(), flags: HISTORY_DONE, id: next_id(), stream });
+    let _ = tx.send(first);
+    Stream { stop }
+}
+
+struct Watches {
+    fd: OwnedFd,
+    /// Folder by watch, and whether it is a churn folder watched at its top
+    /// only.
+    dirs: HashMap<i32, (Vec<u8>, bool)>,
+    /// Watch by folder, to find a moved folder's subtree.
+    wds: BTreeMap<Vec<u8>, i32>,
+    /// The churn folders: the default lazy set, whatever LAZY says.
+    churn: LazyDirs,
+}
+
+/// A folder tree being watched (see `visit`).
+struct Visit<'a> {
+    fd: i32,
+    churn: &'a LazyDirs,
+    found: Mutex<Vec<(Vec<u8>, i32, bool)>>,
+    full: AtomicBool,
+}
+
+/// Threads for watching a tree: opening and listing its folders scales,
+/// adding the watches mostly doesn't.
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(8).thread_name(|i| format!("fsearch-watch-{i}")).build().unwrap())
+}
+
+/// Watch `path`, then list it for the folders to watch below it: a folder
+/// made after the listing is heard by the watch.
+fn visit<'s>(s: &Scope<'s>, path: Vec<u8>, v: &'s Visit<'s>) {
+    if v.full.load(Ordering::Relaxed) || walk::blocked(&path) {
+        return;
+    }
+    let Ok(c) = CString::new(path.as_slice()) else { return };
+    let wd = unsafe { libc::inotify_add_watch(v.fd, c.as_ptr(), MASK) };
+    if wd < 0 {
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            v.full.store(true, Ordering::Relaxed);
+        }
+        return;
+    }
+    let dir = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    let (kids, tagged) = if dir >= 0 {
+        let r = walk::subdirs(dir);
+        unsafe { libc::close(dir) };
+        r
+    } else {
+        (Vec::new(), false)
+    };
+    let sealed = tagged || v.churn.seals(&path);
+    if !sealed {
+        for k in kids {
+            let p = join(&path, k.to_bytes());
+            s.spawn(move |s| visit(s, p, v));
+        }
+    }
+    v.found.lock().unwrap().push((path, wd, sealed));
+}
+
+impl Watches {
+    /// Watch `root` and the folders below it.
+    fn add_tree(&mut self, root: &[u8]) {
+        let v = Visit { fd: self.fd.as_raw_fd(), churn: &self.churn, found: Mutex::new(Vec::new()), full: AtomicBool::new(false) };
+        pool().scope(|s| visit(s, root.to_vec(), &v));
+        for (path, wd, sealed) in v.found.into_inner().unwrap() {
+            self.wds.insert(path.clone(), wd);
+            self.dirs.insert(wd, (path, sealed));
+        }
+        if v.full.into_inner() {
+            let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").unwrap_or_default();
+            let e = format!(
+                "inotify's watch limit (fs.inotify.max_user_watches = {}) is reached: {} folders are watched, and changes in the others show only after a restart",
+                limit.trim(),
+                self.dirs.len()
+            );
+            let mut err = ERROR.lock().unwrap();
+            if err.is_none() {
+                log(&e);
+            }
+            *err = Some(e);
+        }
+    }
+
+    /// Stop watching `path` and the folders below it.
+    fn drop_tree(&mut self, path: &[u8]) {
+        let hi = [path, b"0"].concat(); // '/' + 1 == '0'
+        let gone: Vec<(Vec<u8>, i32)> =
+            self.wds.range(path.to_vec()..hi).filter(|(p, _)| crate::engine::under(p, path)).map(|(p, &wd)| (p.clone(), wd)).collect();
+        for (p, wd) in gone {
+            unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd) };
+            self.wds.remove(&p);
+            self.dirs.remove(&wd);
+        }
+    }
+
+    /// The kernel dropped watch `wd` (its folder is gone).
+    fn forget(&mut self, wd: i32) {
+        if let Some((p, _)) = self.dirs.remove(&wd)
+            && self.wds.get(&p) == Some(&wd)
+        {
+            self.wds.remove(&p);
+        }
+    }
+
+    /// One inotify event: the folder it changed goes in `out`, with the
+    /// engine's flags for it.
+    fn handle(&mut self, wd: i32, mask: u32, name: &[u8], out: &mut Vec<(Vec<u8>, u32)>) {
+        if mask & libc::IN_Q_OVERFLOW != 0 {
+            out.push((b"/".to_vec(), MUST_SCAN_SUBDIRS | KERNEL_DROPPED));
+            return;
+        }
+        if mask & libc::IN_IGNORED != 0 {
+            self.forget(wd);
+            return;
+        }
+        let Some((dir, sealed)) = self.dirs.get(&wd).cloned() else { return };
+        if mask & libc::IN_ISDIR != 0 && !sealed && !name.is_empty() {
+            let child = join(&dir, name);
+            if mask & libc::IN_MOVED_FROM != 0 {
+                self.drop_tree(&child);
+            }
+            if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+                self.add_tree(&child);
+            }
+        }
+        out.push((dir, if sealed { MUST_SCAN_SUBDIRS } else { 0 }));
+    }
+
+    /// Read events until `stop` is written: each read's folders go out as
+    /// one batch, a folder once.
+    fn run(mut self, stop: &OwnedFd, tx: &Sender<Vec<Event>>, stream: u32) {
+        // Aligned for struct inotify_event.
+        let mut buf = vec![0u64; 8192];
+        loop {
+            let mut fds = [
+                libc::pollfd { fd: self.fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return;
+            }
+            if fds[1].revents != 0 {
+                return;
+            }
+            let mut changed = Vec::new();
+            loop {
+                let n = unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len() * 8) };
+                if n <= 0 {
+                    break;
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize) };
+                let mut p = 0;
+                // struct inotify_event: wd i32, mask u32, cookie u32, len u32, name.
+                while p + 16 <= bytes.len() {
+                    let word = |i: usize| u32::from_ne_bytes(bytes[p + i..p + i + 4].try_into().unwrap());
+                    let (wd, mask, len) = (word(0) as i32, word(4), word(12) as usize);
+                    let name = &bytes[p + 16..p + 16 + len];
+                    let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(len)];
+                    self.handle(wd, mask, name, &mut changed);
+                    p += 16 + len;
+                }
+            }
+            let mut seen: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut batch: Vec<Event> = Vec::new();
+            for (path, flags) in changed {
+                match seen.get(&path) {
+                    Some(&i) => batch[i].flags |= flags,
+                    None => {
+                        seen.insert(path.clone(), batch.len());
+                        batch.push(Event { path, flags, id: 0, stream });
+                    }
+                }
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            batch.iter_mut().for_each(|e| e.id = next_id());
+            if tx.send(batch).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::time::Duration;
+
+    /// The changed folders, flags merged, until `want` has arrived or a
+    /// few seconds pass.
+    fn until(rx: &std::sync::mpsc::Receiver<Vec<Event>>, want: &[(&[u8], u32)]) -> HashMap<Vec<u8>, u32> {
+        let mut got: HashMap<Vec<u8>, u32> = HashMap::new();
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !want.iter().all(|(p, f)| got.get(*p).is_some_and(|g| g & f == *f)) {
+            let Ok(b) = rx.recv_timeout(end.saturating_duration_since(std::time::Instant::now())) else { break };
+            for e in b {
+                *got.entry(e.path).or_default() |= e.flags;
+            }
+        }
+        got
+    }
+
+    /// A tree under the data dir (watched as the roots are): a new folder
+    /// is watched as it appears, a folder moved away stops being heard, a
+    /// node_modules is watched at its top only, and a stream started in
+    /// the past says it can't replay.
+    #[test]
+    fn follows_a_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-inotify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/node_modules/pkg")).unwrap();
+        let root = root.canonicalize().unwrap();
+        let r = root.as_os_str().as_encoded_bytes();
+        let p = |s: &str| [r, b"/", s.as_bytes()].concat();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _s = watch(0, tx, 7, r);
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(first.iter().any(|e| e.path == b"/" && e.flags == MUST_SCAN_SUBDIRS), "a stream from the past didn't ask for a relist");
+        assert!(first.iter().all(|e| e.stream == 7) && first.last().unwrap().flags == HISTORY_DONE);
+        // A new folder, then a file in it: both heard.
+        std::fs::create_dir(root.join("a/new")).unwrap();
+        let got = until(&rx, &[(&p("a"), 0)]);
+        assert!(got.contains_key(&p("a")));
+        std::fs::write(root.join("a/new/f"), "x").unwrap();
+        assert!(until(&rx, &[(&p("a/new"), 0)]).contains_key(&p("a/new")), "a folder made after the watch started isn't heard");
+        // Inside node_modules: its top is heard as must-scan-subdirs, below it nothing.
+        std::fs::write(root.join("a/node_modules/pkg/x"), "x").unwrap();
+        std::fs::write(root.join("a/node_modules/y"), "x").unwrap();
+        let got = until(&rx, &[(&p("a/node_modules"), MUST_SCAN_SUBDIRS)]);
+        assert_eq!(got.get(&p("a/node_modules")), Some(&MUST_SCAN_SUBDIRS));
+        assert!(!got.contains_key(&p("a/node_modules/pkg")), "a folder inside node_modules is watched");
+        // Moved: heard at its new path, not its old one.
+        std::fs::rename(root.join("a/new"), root.join("moved")).unwrap();
+        until(&rx, &[(r, 0)]);
+        std::fs::write(root.join("moved/g"), "x").unwrap();
+        let got = until(&rx, &[(&p("moved"), 0)]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(got.contains_key(&p("moved")) && !got.contains_key(&p("a/new")), "a moved folder is heard at its old path");
+    }
+
+    /// Ids grow, even within one nanosecond's reading of the clock.
+    #[test]
+    fn ids_grow() {
+        let a = current_id();
+        assert!(next_id() > a);
+    }
+}

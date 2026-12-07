@@ -143,6 +143,14 @@ impl LazyDirs {
         self.kept.store(set.len(), Ordering::Relaxed);
     }
 
+    /// Does everything under `dir` belong to `dir`'s own unit (a
+    /// node_modules, a CACHEDIR.TAG folder, a folder right in a lazy
+    /// prefix)?
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seals(&self, dir: &[u8]) -> bool {
+        self.unit(dir) == Some(dir.len()) && self.unit(&crate::live::join(dir, b"x")) == Some(dir.len())
+    }
+
     /// The unit a lazy path's changes batch under, as its length within
     /// `path`: a lazy prefix plus one more component (the prefix itself
     /// when the event is on it), else the topmost lazy-name or CACHEDIR

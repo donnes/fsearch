@@ -82,6 +82,10 @@ pub struct Status {
     pub full_disk_access: bool,
     /// Writes the index files (false: following another process's).
     pub owner: bool,
+    /// Why some changes go unheard until a restart (Linux: inotify's watch
+    /// limit reached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<String>,
 }
 
 /// A folder listed on its own on the first run (see `Shared::with_names`).
@@ -253,6 +257,11 @@ impl Engine {
         if opts.home.len() > 1 && opts.home.ends_with('/') {
             opts.home = opts.home.trim_end_matches('/').to_string();
         }
+        // Home is what inotify watches, by its real path, as the index has it.
+        #[cfg(target_os = "linux")]
+        let _ = fsevents::ROOTS.set(vec![
+            Path::new(&opts.home).canonicalize().map_or_else(|_| opts.home.clone().into_bytes(), |p| p.into_os_string().into_encoded_bytes()),
+        ]);
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
         let lock = std::fs::File::create(opts.dir.join("daemon.lock")).map_err(|e| e.to_string())?;
@@ -489,6 +498,10 @@ impl Engine {
             content_pending: self.s.content_pending.load(Ordering::Relaxed),
             full_disk_access: walk::SKIP.get().is_none(),
             owner: self.s.owner(),
+            #[cfg(target_os = "macos")]
+            watch_error: None,
+            #[cfg(target_os = "linux")]
+            watch_error: fsevents::error(),
         }
     }
 
@@ -1463,7 +1476,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             // mustn't run ahead of them on what was seen before the drop.
             seen_max = from;
             (gap, replays) = (None, replays + 1);
-        } else if had_events && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
+        } else if had_events
+            && gap.is_none()
+            && pace.held.is_empty()
+            && !shared.replaying.load(Ordering::Relaxed)
+            // inotify hears only home: the rest is in sync as of the last
+            // relist, so only a relist moves `synced_at` on Linux.
+            && cfg!(target_os = "macos")
+        {
             // Everything up to this batch is applied (a change's event can
             // trail it by the stream latency; relisting keeps a margin) —
             // except pending lazy changes, so cap at the oldest one's
@@ -1783,7 +1803,8 @@ mod tests {
     /// that drops too, it has more history behind it than fseventsd hands
     /// over: the stream restarts from now and what changed since the save is
     /// relisted at once, not after more replays and minutes of changes going
-    /// unseen.
+    /// unseen. (inotify never drops a replay: it has none to drop.)
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_save_replay_that_drops_twice_relists_at_once() {
         let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-replay-drop-{}", std::process::id()));
