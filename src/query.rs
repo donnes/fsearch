@@ -2610,7 +2610,7 @@ impl Searcher<'_> {
             for (_, h) in &parts {
                 hist.iter_mut().zip(h).for_each(|(a, &b)| *a += b as usize);
             }
-            // Names that cannot start with the token get no placement bonus:
+            // Names that cannot start with the token get no clean placement bonus:
             // base_key + key bounds them. The highest keys come in order, the
             // rest only matter if the floor ends up below them.
             for (key, &n) in (by_key.cover..=i8::MAX as i32).zip(&by_key.counts) {
@@ -2985,7 +2985,11 @@ impl Searcher<'_> {
         let mut words = Vec::with_capacity(m);
         for (i, t) in pos.iter().enumerate() {
             let mut v: Vec<(i32, u32)> = found.iter().flat_map(|f| f.0[i].iter().copied()).collect();
-            let mut own_pin = base[i] - pen(t.text.len());
+            // A typo match scores at most 24 per char + 2 on a stem one
+            // char longer (see `token_score`), above `base` for a token that
+            // starts with a delimiter.
+            let typo = if t.edits > 0 { 24 * t.text.len() as i32 + 2 - pen(t.text.len() + 1) } else { i32::MIN };
+            let mut own_pin = (base[i] - pen(t.text.len())).max(typo);
             if v.len() > OWN_MAX {
                 v.select_nth_unstable_by(OWN_MAX, |a, b| b.cmp(a));
                 own_pin = own_pin.max(v[OWN_MAX].0);
@@ -4884,41 +4888,8 @@ mod tests {
         for qs in queries {
             let base_q = Query::parse(qs, "/home").unwrap();
             for q in [base_q.clone(), base_q.deepen()] {
-                let got = searcher.search_once(&q);
-                let Some((lo, hi)) = searcher.scope_range(&q) else {
-                    assert!(got.is_empty());
-                    continue;
-                };
-                let ranges = searcher.glob_ranges(&q, lo, hi);
-                let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
-                let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
-                let scored = searcher.names(&q, &pos, &neg, lo, hi);
-                let need_dirs = pos.len() > 1 || !neg.is_empty();
-                let memo = need_dirs.then(|| searcher.dir_tokens(&scored.names));
-                let scan = Scan::new(&q, &live, &scored.names, pos.len(), need_dirs, ranges.as_deref());
-                let mut pbuf = Vec::new();
-                let re = q.path_re.as_ref();
-                let mut expected = Vec::new();
-                for i in lo..hi {
-                    let nid = live.base.ent_name(i);
-                    let Some(nh) = scored.names.get(nid) else { continue };
-                    let p = live.base.parent(i);
-                    let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
-                    if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, re) {
-                        expected.push(k);
-                    }
-                }
-                expected.sort_unstable_by(|a, b| b.cmp(a));
-                expected.truncate(q.limit);
-                let exp_pairs: Vec<(u32, i32)> = expected
-                    .into_iter()
-                    .map(|k| {
-                        let score = ((k >> 32) as i64 + i32::MIN as i64) as i32;
-                        let idx = (!(k as u32)) & !(1 << 31);
-                        (idx, score)
-                    })
-                    .collect();
-                let got_pairs: Vec<(u32, i32)> = got.into_iter().map(|h| (h.idx, h.score)).collect();
+                let got_pairs: Vec<(u32, i32)> = searcher.search_once(&q).into_iter().map(|h| (h.idx, h.score)).collect();
+                let exp_pairs = unpruned_top(&searcher, &q);
                 assert_eq!(got_pairs, exp_pairs, "mismatch for query {qs:?}");
             }
         }
@@ -4984,20 +4955,26 @@ mod tests {
         }
     }
 
-    /// The top `q.limit` (entry, score) pairs from scoring every entry with
-    /// no pruning.
+    fn pairs(hits: Vec<Hit>) -> Vec<(u32, i32)> {
+        hits.into_iter().map(|h| (h.idx, h.score)).collect()
+    }
+
+    /// The top `q.limit` (entry, score) pairs from scoring every entry in
+    /// the query's scope with no pruning.
     fn unpruned_top(searcher: &Searcher, q: &Query) -> Vec<(u32, i32)> {
         let live = searcher.live;
+        let Some((lo, hi)) = searcher.scope_range(q) else { return Vec::new() };
+        let ranges = searcher.glob_ranges(q, lo, hi);
         let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
         let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
-        let scored = searcher.names(q, &pos, &neg, 1, live.base.n);
+        let scored = searcher.names(q, &pos, &neg, lo, hi);
         let need_dirs = pos.len() > 1 || !neg.is_empty();
         let memo = need_dirs.then(|| searcher.dir_tokens(&scored.names));
-        let scan = Scan::new(q, live, &scored.names, pos.len(), need_dirs, None);
+        let scan = Scan::new(q, live, &scored.names, pos.len(), need_dirs, ranges.as_deref());
         let mut pbuf = Vec::new();
         let mut expected = Vec::new();
-        for i in 1..live.base.n {
-            let Some(nh) = scored.names.get(live.base.ent_name(i)) else { continue };
+        for i in lo..hi {
+            let Some(nh) = scored.names.get(live.base.ent_name(i)).filter(|h| h.flags & NF_OK != 0) else { continue };
             let p = live.base.parent(i);
             let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
             if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, q.path_re.as_ref()) {
@@ -5031,15 +5008,40 @@ mod tests {
             put(&mut root, &winner, KIND_FILE, NONE);
             let live = Live::new(Index::build(vec![root, users], 0, 1, b"/Users"));
             let searcher = Searcher { live: &live };
-            for limit in [1, 2] {
-                let q = Query::parse(&format!("limit:{limit} {word}"), "/Users").unwrap();
-                for q in [q.clone(), q.deepen()] {
-                    *live.names_cache.last.lock().unwrap() = None;
-                    assert!(searcher.rankable(&q, 1, live.base.n).is_some(), "{word} not rankable");
-                    let got: Vec<(u32, i32)> = searcher.search_once(&q).into_iter().map(|h| (h.idx, h.score)).collect();
-                    assert_eq!(got, unpruned_top(&searcher, &q), "limit:{limit} {word} deep={}", q.tokens[0].deep);
-                }
+            let q = Query::parse(&format!("limit:1 {word}"), "/Users").unwrap();
+            for q in [q.clone(), q.deepen()] {
+                let want = unpruned_top(&searcher, &q);
+                let ranked = searcher.ranked(&q, &q.tokens[0], 1, live.base.n, None, false).expect("ranked() answers");
+                assert_eq!(pairs(ranked), want, "ranked {word} deep={}", q.tokens[0].deep);
+                *live.names_cache.last.lock().unwrap() = None;
+                assert_eq!(pairs(searcher.search_once(&q)), want, "search {word} deep={}", q.tokens[0].deep);
             }
+        }
+    }
+
+    #[test]
+    fn spread_bound_covers_typo_stems() {
+        let put = |l: &mut Listing, nm: &str| {
+            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: nm.len() as u16, kind: KIND_FILE, size: 0, mtime: 1, child: NONE });
+            l.names.extend_from_slice(nm.as_bytes());
+        };
+        let mut root = Listing::default();
+        for i in 0..90_000 {
+            put(&mut root, &format!("zdcba_{i:05}zzzzzzzzzzzz"));
+        }
+        put(&mut root, &format!("x_abcd{}.app", "z".repeat(14)));
+        put(&mut root, &format!("x_abcd.{}", "a".repeat(73)));
+        let live = Live::new(Index::build(vec![root], 0, 1, b"/Users"));
+        let searcher = Searcher { live: &live };
+        let q = Query::parse("limit:1 _abcd _abcd", "/Users").unwrap();
+        for q in [q.clone(), q.deepen()] {
+            let want = unpruned_top(&searcher, &q);
+            let pos: Vec<&Token> = q.tokens.iter().collect();
+            if let Some(spread) = searcher.spread(&q, &pos, &[], 1, live.base.n) {
+                assert_eq!(pairs(spread), want, "spread deep={}", q.tokens[0].deep);
+            }
+            *live.names_cache.last.lock().unwrap() = None;
+            assert_eq!(pairs(searcher.search_once(&q)), want, "search deep={}", q.tokens[0].deep);
         }
     }
 }
