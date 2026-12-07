@@ -63,6 +63,8 @@ const MASK: u32 = libc::IN_CREATE
 
 /// The last id handed out.
 static LAST: AtomicU64 = AtomicU64::new(0);
+/// The last id `current_id` handed out: a stream from it starts now.
+static FRESH: AtomicU64 = AtomicU64::new(0);
 
 /// A new id: now, in nanoseconds, and past every id before it.
 fn next_id() -> u64 {
@@ -72,7 +74,9 @@ fn next_id() -> u64 {
 
 /// The newest event id: now.
 pub fn current_id() -> u64 {
-    next_id()
+    let id = next_id();
+    FRESH.store(id, Ordering::SeqCst);
+    id
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -96,7 +100,7 @@ impl Drop for Stream {
 /// arrive on `tx` until the returned stream is dropped.
 pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
     // Anything but the id `current_id` just handed out asks for history.
-    let replay = since != LAST.load(Ordering::SeqCst);
+    let replay = since == 0 || since != FRESH.load(Ordering::SeqCst);
     let stop = Arc::new(unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC)) });
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     let mut first = Vec::new();
