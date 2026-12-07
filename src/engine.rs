@@ -386,10 +386,10 @@ impl Engine {
                     s.watch(from);
                 }
             }
-            if let Some(l) = s.live.read().unwrap().as_ref() {
-                if let Some(z) = walk::LAZY.get() {
-                    z.seed(&l.base);
-                }
+            if let Some(l) = s.live.read().unwrap().as_ref()
+                && let Some(z) = walk::LAZY.get()
+            {
+                z.seed(&l.base);
             }
             if replay.is_some() {
                 std::thread::sleep(Duration::from_millis(15));

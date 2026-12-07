@@ -1645,12 +1645,11 @@ pub(crate) fn zones(kind: &[u8], size: &[u32], mtime: &[u32]) -> Vec<Zone> {
 #[inline]
 fn fast_hash(bytes: &[u8]) -> u64 {
     let mut h = (bytes.len() as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-    let mut chunks = bytes.chunks_exact(8);
-    for c in &mut chunks {
-        let w = u64::from_le_bytes(c.try_into().unwrap());
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
         h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
-    let rem = chunks.remainder();
     if !rem.is_empty() {
         let mut w = [0u8; 8];
         w[..rem.len()].copy_from_slice(rem);
@@ -1830,5 +1829,101 @@ mod tests {
         let mut p = Vec::new();
         idx.path(idx.n - 1, &mut p);
         assert_eq!(p, b"/d".repeat(301));
+    }
+
+    #[test]
+    fn unpack_into_matches_unpack() {
+        let cases: &[&[u8]] = &[
+            b"plain.txt",
+            b"0123456789abcdef",
+            b"0123456789abcdefa",
+            b"0123456789ABCDEF0123456789ABCDEF",
+            b"prefix-deadbeef0123456789abcdef01234567-suffix.log",
+            b"01234567-89ab-cdef-0123-456789abcdef",
+            b"chunk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin",
+        ];
+        let mut packed = Vec::new();
+        let mut reuse = Vec::new();
+        for &raw in cases {
+            packed.clear();
+            let is_packed = pack_name(raw, &mut packed);
+            if is_packed {
+                let expected = unpack(&packed[1..]);
+                assert_eq!(&*expected, raw);
+                let len = unpack_into(&packed[1..], &mut reuse);
+                assert_eq!(&reuse[..len], raw);
+            } else {
+                assert!(raw.len() < HEX_RUN || raw.windows(HEX_RUN).all(|w| !w.iter().all(|b| b.is_ascii_hexdigit())));
+            }
+        }
+    }
+
+    #[test]
+    fn holding_lazy_counts_and_parallel_build() {
+        let mut ls = Vec::new();
+        let mut root_names = Vec::new();
+        let mut root_ents = Vec::new();
+        let push_ent = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size: 42, mtime, child });
+        };
+        // /home (id 1), /node_modules (id 2), /Applications (id 3)
+        push_ent(&mut root_names, &mut root_ents, b"home", KIND_DIR, 100, 1);
+        push_ent(&mut root_names, &mut root_ents, b"node_modules", KIND_DIR, 200, 2);
+        push_ent(&mut root_names, &mut root_ents, b"Applications", KIND_DIR, 300, 3);
+        ls.push(Listing { id: 0, names: root_names, ents: root_ents });
+
+        for (dir_id, extra_mtime) in [(1u32, 1_700_000_000u32), (2, 1_600_000_000), (3, 1_650_000_000)] {
+            let mut names = Vec::new();
+            let mut ents = Vec::new();
+            push_ent(&mut names, &mut ents, b"shared.txt", KIND_FILE, extra_mtime, NONE);
+            push_ent(&mut names, &mut ents, b".env", KIND_FILE, extra_mtime, NONE);
+            push_ent(&mut names, &mut ents, b"0123456789abcdef0123456789abcdef.dat", KIND_FILE, extra_mtime, NONE);
+            for i in 0..40u32 {
+                let nm = format!("item_{dir_id}_{i:02}.rs");
+                push_ent(&mut names, &mut ents, nm.as_bytes(), KIND_FILE, 1000 + i, NONE);
+            }
+            ls.push(Listing { id: dir_id, names, ents });
+        }
+        let idx = Index::build(ls, 7, 123, b"/home");
+
+        // holding() matches only KIND_FILE entries and returns parent paths.
+        let mut paths = idx.holding(b"shared.txt");
+        paths.sort();
+        assert_eq!(paths, vec![b"/Applications".to_vec(), b"/home".to_vec(), b"/node_modules".to_vec()]);
+        let mut dot_paths = idx.holding(b".env");
+        dot_paths.sort();
+        assert_eq!(dot_paths, vec![b"/Applications".to_vec(), b"/home".to_vec(), b"/node_modules".to_vec()]);
+        assert!(idx.holding(b"home").is_empty());
+        assert!(idx.holding(b"missing.txt").is_empty());
+
+        // Lazy class_count / double_count match raw bitmap popcounts.
+        for c in 0..CLASSES {
+            let expected: u32 = idx.bitmap(BM_FIRST + c).iter().zip(idx.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum();
+            assert_eq!(idx.class_count(c), expected);
+            let expected_dbl: u32 = idx.bitmap(BM_DOUBLE + c).iter().map(|w| w.count_ones()).sum();
+            assert_eq!(idx.double_count(c), expected_dbl);
+        }
+
+        // max_mtime, dir_names, name_prior, and by_key invariants.
+        assert_eq!(idx.max_mtime(), 1_700_000_000);
+        let dn = idx.dir_names();
+        for k in 0..idx.u {
+            let has_dir = idx.ents(k as u32).any(|e| e != 0 && idx.kind(e as usize) & 3 == KIND_DIR);
+            let bit = (dn[k / 64] >> (k % 64)) & 1 != 0;
+            assert_eq!(bit, has_dir, "dir_names mismatch for name id {k}");
+        }
+        // Duplicate name entries must be ordered by descending parent prior, then ascending entry id.
+        let shared_id = (0..idx.u as u32).find(|&k| &*idx.uname(k) == b"shared.txt").unwrap();
+        let ents: Vec<u32> = idx.ents(shared_id).collect();
+        assert_eq!(ents.len(), 3);
+        let priors: Vec<i8> = ents.iter().map(|&e| idx.dir_prior()[idx.parent(e as usize) as usize]).collect();
+        assert!(priors.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(idx.name_prior()[shared_id as usize], priors[0]);
+
+        // by_key counting sort keeps descending order of key.
+        let bk = idx.by_key();
+        assert!(bk.list.windows(2).all(|w| w[0].0 >= w[1].0));
     }
 }

@@ -4035,7 +4035,7 @@ fn find_folded(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> 
         if std::arch::is_x86_feature_detected!("avx2") {
             return unsafe { find_folded_avx2(hay, from, needle, pair) };
         }
-        return find_folded_sse2(hay, from, needle, pair);
+        find_folded_sse2(hay, from, needle, pair)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -4937,6 +4937,38 @@ mod tests {
         assert_eq!(r, [e.clone(), e]);
         let plan = |p: &str| format!("{:?}", Grep::new(p, GrepMode::Literal).unwrap().plan());
         assert_eq!(plan("hello world"), format!("{:?}", literal_plan(b"hello world")));
+    }
+
+    #[test]
+    fn find_folded_simd_matches_scalar() {
+        let scalar = |hay: &[u8], from: usize, needle: &[u8]| -> Option<usize> {
+            let n = needle.len();
+            if n == 0 || hay.len() < from + n {
+                return None;
+            }
+            (from..=hay.len() - n).find(|&i| hay[i..i + n].iter().zip(needle).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+        };
+        let needles: &[&[u8]] = &[b"a", b"ab", b"report", b"foo_bar_baz_1234567890", b"x_y_z_0123456789abcdef0123456789"];
+        for &needle in needles {
+            let pair = (0, needle.len().saturating_sub(1));
+            for pad in [0usize, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 97] {
+                let mut hay = vec![b'q'; pad];
+                hay.extend(needle.iter().enumerate().map(|(i, &b)| if i % 2 == 0 { b.to_ascii_uppercase() } else { b }));
+                hay.extend_from_slice(b"____tail____");
+                for from in [0, pad.saturating_sub(1), pad, pad + 1] {
+                    let from = from.min(hay.len());
+                    assert_eq!(find_folded(&hay, from, needle, pair), scalar(&hay, from, needle), "needle={needle:?} pad={pad} from={from}");
+                }
+                // False-positive prefix/pair bytes without full match.
+                let mut miss = vec![b'q'; pad];
+                miss.push(needle[0].to_ascii_uppercase());
+                miss.extend(std::iter::repeat_n(b'z', needle.len().saturating_sub(1)));
+                miss.push(*needle.last().unwrap());
+                assert_eq!(find_folded(&miss, 0, needle, pair), scalar(&miss, 0, needle));
+            }
+        }
+        assert_eq!(find_folded(b"short", 0, b"longer_needle", (0, 12)), None);
+        assert_eq!(find_folded(b"a\xc3\xa9Bc", 0, b"\xc3\xa9bc", (1, 3)), Some(1));
     }
 
     /// A rescan of a folder above home syncs all of home; one of a sibling

@@ -267,4 +267,42 @@ mod tests {
     fn virtual_mounts_are_flagged() {
         assert!(is_mount(b"/proc") && !is_mount(b"/usr") && !is_mount(b"/"));
     }
+
+    #[test]
+    fn scan_leaf_single_and_multi_child_dirs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-walk-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("chain/only/leaf")).unwrap();
+        std::fs::create_dir_all(root.join("branch/a")).unwrap();
+        std::fs::create_dir_all(root.join("branch/b")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("chain/only/leaf/f.txt"), b"ok").unwrap();
+        std::fs::write(root.join("branch/a/a.txt"), b"1").unwrap();
+        std::fs::write(root.join("branch/b/b.txt"), b"2").unwrap();
+        let ls = crate::walk::scan(root.as_os_str().as_encoded_bytes(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+        let idx = crate::index::Index::build(ls, 0, 0, b"/");
+        let mut paths = Vec::new();
+        let mut buf = Vec::new();
+        for i in 1..idx.n {
+            idx.path(i, &mut buf);
+            paths.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/branch",
+                "/branch/a",
+                "/branch/a/a.txt",
+                "/branch/b",
+                "/branch/b/b.txt",
+                "/chain",
+                "/chain/only",
+                "/chain/only/leaf",
+                "/chain/only/leaf/f.txt",
+                "/empty",
+            ]
+        );
+    }
 }

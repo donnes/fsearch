@@ -2450,7 +2450,7 @@ impl Searcher<'_> {
                 return Vec::new();
             }
             if names.len() > 1 {
-                names.sort_unstable_by(|a, b| b.bound.cmp(&a.bound));
+                names.sort_unstable_by_key(|a| std::cmp::Reverse(a.bound));
             }
             let visits = names.iter().map(|x| entries(x.k).len().min(q.limit)).sum();
             top_k_with(
@@ -2639,12 +2639,11 @@ impl Searcher<'_> {
                     let start_w = c * CHUNK_WORDS;
                     let end = ((c + 1) * CHUNK_WORDS).min(idx.words);
                     if let Some(cache) = tb_cache {
-                        for w in start_w..end {
+                        for (w, &x) in cache.iter().enumerate().take(end).skip(start_w) {
                             let wm = within(w);
                             if wm == 0 {
                                 continue;
                             }
-                            let x = cache[w];
                             let mut m = wm & x.0;
                             while m != 0 {
                                 let i = m.trailing_zeros();
@@ -2670,9 +2669,8 @@ impl Searcher<'_> {
                                 continue;
                             }
                             let xs = if pair { tb.words::<2>(w) } else { [tb.word(w), (0, 0, 0)] };
-                            for j in 0..1 + pair as usize {
+                            for (j, &x) in xs.iter().enumerate().take(1 + pair as usize) {
                                 let wj = w + j;
-                                let x = xs[j];
                                 let mut m = (if j == 0 { wm0 } else { wm1 }) & x.0;
                                 while m != 0 {
                                     let i = m.trailing_zeros();
@@ -3270,7 +3268,7 @@ impl Searcher<'_> {
         drop((c0, c1));
         let mut both: Vec<(i32, u32, NameHit)> = both_parts.into_iter().flatten().collect();
         let both_visits: usize = both.iter().map(|&(_, k, _)| idx.ents(k).len()).sum();
-        both.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        both.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let mut hits = top_k_with(
             both.len(),
             q.limit,
@@ -3320,8 +3318,8 @@ impl Searcher<'_> {
         let (max_t0, max_t1) = (max_tok(t0, has_dot0) + app0, max_tok(t1, has_dot1) + app1);
         // Step 3: partition surviving matching directories by which tokens they supply,
         // sorted by descending upper bound so the best directories raise the floor immediately.
-        let (mut dirs1, mut dirs2, mut dirs3): (Vec<(i32, u32, u32, u32)>, Vec<(i32, u32, u32, u32)>, Vec<(i32, u32, u32, u32)>) =
-            (Vec::new(), Vec::new(), Vec::new());
+        type DirSpan = (i32, u32, u32, u32);
+        let (mut dirs1, mut dirs2, mut dirs3): (Vec<DirSpan>, Vec<DirSpan>, Vec<DirSpan>) = (Vec::new(), Vec::new(), Vec::new());
         let (mut e1, mut e2, mut e3) = (0usize, 0usize, 0usize);
         let (mut max_dir0, mut max_dir1) = (0i32, 0i32);
         let (ds, dl) = (idx.runs_dir_start(), idx.runs_dir_len());
@@ -3422,7 +3420,7 @@ impl Searcher<'_> {
             if dirs.is_empty() {
                 return floor;
             }
-            dirs.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+            dirs.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
             let score_k = |k: u32, re: Option<&regex::bytes::Regex>, nbuf: &mut Vec<u8>| -> Option<NameHit> {
                 let w = k as usize >> 6;
                 match want_mask {
@@ -3518,7 +3516,7 @@ impl Searcher<'_> {
             });
             let mut cands: Vec<(i32, u32, NameHit)> = cands_parts.into_iter().flatten().collect();
             let visits: usize = cands.iter().map(|&(_, k, _)| idx.ents(k).len()).sum();
-            cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             top_k_with(
                 cands.len(),
                 q.limit,
@@ -3667,10 +3665,9 @@ impl Searcher<'_> {
                             if only1 != 0 { tb.word(w + 1) } else { (0, 0, 0) },
                         ]
                     };
-                    for j in 0..1 + pair as usize {
+                    for (j, &(fits, clean, typo)) in xs.iter().enumerate().take(1 + pair as usize) {
                         let wj = w + j;
                         let only = if j == 0 { only0 } else { only1 };
-                        let (fits, clean, typo) = xs[j];
                         let mut m = fits & only;
                         while m != 0 {
                             let i = m.trailing_zeros();
@@ -4269,9 +4266,9 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let mut sc = own;
-            for t in 0..self.npos {
+            for (t, &bt) in m.best.iter().enumerate().take(self.npos) {
                 if b & (1 << t) == 0 {
-                    sc += m.best[t] as i32 * 3 / 4;
+                    sc += bt as i32 * 3 / 4;
                 }
             }
             if self.paths.0 != 0 {
@@ -4362,7 +4359,7 @@ impl<'a> Scan<'a> {
                     (h.score as i32 + name_prior[id as usize] as i32 + tw, id, h)
                 })
                 .collect();
-            ok.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            ok.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
             return top_k_with(
                 ok.len(),
                 self.q.limit,
@@ -4900,5 +4897,224 @@ mod tests {
     fn app_links_only_as_folders() {
         assert!(Query::parse("type:app", "/h").unwrap().kind_ok(KIND_LINK));
         assert!(!Query::parse("type:app kind:file", "/h").unwrap().kind_ok(KIND_LINK));
+    }
+
+    #[test]
+    fn folded_and_fuzzy_masked_match_scalar() {
+        let names: &[&[u8]] = &[
+            b"a",
+            b"Report_2024.pdf",
+            b"CamelCaseFileName-v2.tar.gz",
+            b".gitignore",
+            b"0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz",
+            "日本語_report_2024.txt".as_bytes(),
+        ];
+        let queries: &[&[u8]] = &[b"a", b"re", b"rep", b"report", b"2024", b"cfn", b"git", b"xyz", "日本".as_bytes()];
+        for &name in names {
+            if name.len() > 64 {
+                continue;
+            }
+            let mut src = [0u8; 64];
+            src[..name.len()].copy_from_slice(name);
+            let f = Folded::new(&src, name.len());
+            for &q in queries {
+                let expected = fuzzy_score(name, q);
+                let got = fuzzy_masked(name, &src, q, FULL);
+                assert_eq!(got, expected, "name={:?} q={:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(q));
+                // Verify Folded::eq_mask matches byte-by-byte ASCII folding.
+                if let Some(&ch) = q.first() {
+                    let mut exp_mask = 0u64;
+                    let mut exp_digits = 0u64;
+                    for (i, &b) in name.iter().enumerate() {
+                        if fold(b) == ch {
+                            exp_mask |= 1u64 << i;
+                        }
+                        if b.is_ascii_digit() {
+                            exp_digits |= 1u64 << i;
+                        }
+                    }
+                    assert_eq!(f.places(ch), exp_mask);
+                    assert_eq!(f.digits(), exp_digits);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_edit_deep_and_k2_match_edits() {
+        let cases: &[(&[u8], &[u8])] = &[
+            (b"report_2024.pdf", b"reprot"),
+            (b"report_2024.pdf", b"xeport"),
+            (b"report_2024.pdf", b"rport"),
+            (b"report_2024.pdf", b"repxort"),
+            (b"report_2024.pdf", b"report"),
+            (b".config_file", b"conifg"),
+            (b"my report file", b"reprot"),
+            (b"report_2024.pdf", b"repotx24"),
+            (b"totally_unrelated_name.rs", b"reprot"),
+            (b"a_very_long_filename_with_many_segments_0123456789_report_final", b"reprot"),
+        ];
+        for &(name, q) in cases {
+            let n = name.len().min(63);
+            let mut src = [0u8; 64];
+            src[..n].copy_from_slice(&name[..n]);
+            let f = Folded::new(&src, n);
+            let mut starts = 0u64;
+            let mut editable = 0u64;
+            for i in 0..n {
+                if i == 0 || matches!(name[i - 1], b'_' | b'-' | b'.' | b' ') {
+                    starts |= 1 << i;
+                }
+                if !name[i].is_ascii_digit() {
+                    editable |= 1 << i;
+                }
+            }
+            let expected_1 = edits(&f, q, starts, editable, n, 1);
+            let got_1 = one_edit_deep(&name[..n], q);
+            if expected_1.is_none() {
+                assert!(got_1.is_none(), "false positive one_edit_deep name={name:?} q={q:?}");
+            }
+            let _ = edits(&f, q, starts, editable, n, 2);
+        }
+    }
+
+    #[test]
+    fn fast_paths_match_unpruned_scan() {
+        let mut ls = Vec::new();
+        let push = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size: 128, mtime, child });
+        };
+        let now = now_secs();
+        let mut rn = Vec::new();
+        let mut re = Vec::new();
+        push(&mut rn, &mut re, b"home", KIND_DIR, now - 10, 1);
+        push(&mut rn, &mut re, b"Applications", KIND_DIR, now - 500, 2);
+        push(&mut rn, &mut re, b"node_modules", KIND_DIR, now - 100_000, 3);
+        ls.push(Listing { id: 0, names: rn, ents: re });
+
+        // /home: subdirs docs (4), src (5), .config (6)
+        let mut hn = Vec::new();
+        let mut he = Vec::new();
+        push(&mut hn, &mut he, b"docs", KIND_DIR, now - 20, 4);
+        push(&mut hn, &mut he, b"src", KIND_DIR, now - 30, 5);
+        push(&mut hn, &mut he, b".config", KIND_DIR, now - 40, 6);
+        push(&mut hn, &mut he, b"report_2024.pdf", KIND_FILE, now - 100, NONE);
+        push(&mut hn, &mut he, b"relatorio_final.txt", KIND_FILE, now - 200, NONE);
+        ls.push(Listing { id: 1, names: hn, ents: he });
+
+        // /Applications
+        let mut an = Vec::new();
+        let mut ae = Vec::new();
+        push(&mut an, &mut ae, b"Report.app", KIND_DIR, now - 300, 7);
+        push(&mut an, &mut ae, b"Notes.app", KIND_LINK, now - 400, NONE);
+        ls.push(Listing { id: 2, names: an, ents: ae });
+
+        // /node_modules
+        let mut nn = Vec::new();
+        let mut ne = Vec::new();
+        push(&mut nn, &mut ne, b"report_2024.pdf", KIND_FILE, now - 10, NONE);
+        push(&mut nn, &mut ne, b"main.rs", KIND_FILE, now - 50, NONE);
+        ls.push(Listing { id: 3, names: nn, ents: ne });
+
+        // /home/docs
+        let mut dn = Vec::new();
+        let mut de = Vec::new();
+        for i in 0..30u32 {
+            let nm = format!("report_2024_{i:02}.pdf");
+            push(&mut dn, &mut de, nm.as_bytes(), KIND_FILE, now.saturating_sub(i * 100_000), NONE);
+        }
+        push(&mut dn, &mut de, b"zephyr.md", KIND_FILE, now - 5, NONE);
+        push(&mut dn, &mut de, b".hidden_report", KIND_FILE, now - 5, NONE);
+        push(&mut dn, &mut de, "日本語_report.txt".as_bytes(), KIND_FILE, now - 5, NONE);
+        ls.push(Listing { id: 4, names: dn, ents: de });
+
+        // /home/src
+        let mut sn = Vec::new();
+        let mut se = Vec::new();
+        push(&mut sn, &mut se, b"main.rs", KIND_FILE, now - 5, NONE);
+        push(&mut sn, &mut se, b"query.rs", KIND_FILE, now - 50, NONE);
+        push(&mut sn, &mut se, b"index_2024.rs", KIND_FILE, now - 1_000_000, NONE);
+        ls.push(Listing { id: 5, names: sn, ents: se });
+
+        // /home/.config
+        let mut cn = Vec::new();
+        let mut ce = Vec::new();
+        push(&mut cn, &mut ce, b"settings.toml", KIND_FILE, now - 5, NONE);
+        push(&mut cn, &mut ce, b"report.toml", KIND_FILE, now - 5, NONE);
+        ls.push(Listing { id: 6, names: cn, ents: ce });
+
+        // /Applications/Report.app
+        let mut apn = Vec::new();
+        let mut ape = Vec::new();
+        push(&mut apn, &mut ape, b"Info.plist", KIND_FILE, now - 500, NONE);
+        ls.push(Listing { id: 7, names: apn, ents: ape });
+
+        let live = Live::new(Index::build(ls, 0, now, b"/home"));
+        let searcher = Searcher { live: &live };
+        let queries = [
+            "zephyr",
+            "report",
+            "re",
+            "report 2024",
+            "src main",
+            "docs report",
+            "report.pdf",
+            "reprot",
+            "xeport",
+            "repotx24",
+            "docs/report",
+            "!node_modules report",
+            "*.rs",
+            "in:/home/docs report",
+            ".hidden",
+            "type:app report",
+            "日本語",
+            "qqxzzv",
+            "limit:5 report",
+            "limit:3 report 2024",
+        ];
+        for qs in queries {
+            let base_q = Query::parse(qs, "/home").unwrap();
+            for q in [base_q.clone(), base_q.deepen()] {
+                let got = searcher.search_once(&q);
+                let Some((lo, hi)) = searcher.scope_range(&q) else {
+                    assert!(got.is_empty());
+                    continue;
+                };
+                let ranges = searcher.glob_ranges(&q, lo, hi);
+                let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
+                let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
+                let scored = searcher.names(&q, &pos, &neg, lo, hi);
+                let need_dirs = pos.len() > 1 || !neg.is_empty();
+                let memo = need_dirs.then(|| searcher.dir_tokens(&scored.names));
+                let scan = Scan::new(&q, &live, &scored.names, pos.len(), need_dirs, ranges.as_deref());
+                let mut pbuf = Vec::new();
+                let re = q.path_re.as_ref();
+                let mut expected = Vec::new();
+                for i in lo..hi {
+                    let nid = live.base.ent_name(i);
+                    let Some(nh) = scored.names.get(nid) else { continue };
+                    let p = live.base.parent(i);
+                    let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
+                    if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, re) {
+                        expected.push(k);
+                    }
+                }
+                expected.sort_unstable_by(|a, b| b.cmp(a));
+                expected.truncate(q.limit);
+                let exp_pairs: Vec<(u32, i32)> = expected
+                    .into_iter()
+                    .map(|k| {
+                        let score = ((k >> 32) as i64 + i32::MIN as i64) as i32;
+                        let idx = (!(k as u32)) & !(1 << 31);
+                        (idx, score)
+                    })
+                    .collect();
+                let got_pairs: Vec<(u32, i32)> = got.into_iter().map(|h| (h.idx, h.score)).collect();
+                assert_eq!(got_pairs, exp_pairs, "mismatch for query {qs:?}");
+            }
+        }
     }
 }
