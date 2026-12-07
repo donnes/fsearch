@@ -271,6 +271,7 @@ impl Journal {
         if let Err(e) = self.file.write_all(&out) {
             log(format!("journal: {e}"));
             self.broken = true;
+            self.replace(false);
             return;
         }
         self.len += out.len() as u64;
@@ -469,7 +470,7 @@ impl Watches {
             return;
         }
         let Some((dir, sealed)) = self.dirs.get(&wd).cloned() else { return };
-        if name == JOURNAL.as_bytes() || name == JOURNAL_TMP.as_bytes() {
+        if mask & libc::IN_ISDIR == 0 && (name == JOURNAL.as_bytes() || name == JOURNAL_TMP.as_bytes()) {
             return;
         }
         if mask & libc::IN_ISDIR != 0 && !sealed && !name.is_empty() {
@@ -720,10 +721,11 @@ mod tests {
         assert_eq!(t.next(100, 0).len(), 1);
         j.file = File::open(root.join(JOURNAL)).unwrap();
         j.append(&[ev(b"/x/b", 102)]);
+        let lost = t.next(100, 0);
         j.append(&[ev(b"/x/c", 103)]);
         let got = t.next(100, 0);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(got.iter().any(|e| e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0), "a lost batch didn't make followers relist");
+        assert!(lost.iter().any(|e| e.path == b"/" && e.flags & MUST_SCAN_SUBDIRS != 0), "a lost batch didn't make followers relist at once");
         assert!(got.iter().any(|e| e.path == b"/x/c"), "the journal didn't resume after a failed append");
     }
 
@@ -743,9 +745,14 @@ mod tests {
         std::fs::write(root.join("b/d/x"), "x").unwrap();
         assert!(until(&brx, &[(&p("b/d"), 0)]).contains_key(&p("b/d")));
         std::fs::write(root.join("c/y"), "x").unwrap();
-        let got = until(&arx, &[(&p("b/d"), 0), (&p("c"), 0)]);
+        // A folder that only shares the journal's name is watched as any other.
+        std::fs::create_dir(root.join("c/fsearch-events")).unwrap();
+        until(&arx, &[(&p("c"), 0)]);
+        std::fs::write(root.join("c/fsearch-events/z"), "x").unwrap();
+        let got = until(&arx, &[(&p("b/d"), 0), (&p("c"), 0), (&p("c/fsearch-events"), 0)]);
         let _ = std::fs::remove_dir_all(&root);
         assert!(got.contains_key(&p("c")));
+        assert!(got.contains_key(&p("c/fsearch-events")), "a folder named like the journal went unwatched");
         assert!(!got.contains_key(&p("b")), "an owner heard another owner's journal");
     }
 

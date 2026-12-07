@@ -1271,7 +1271,9 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         if let Some(w) = pace.wait(Instant::now()) {
             wait = wait.min(w);
         }
-        if !shared.owner() {
+        // A Linux follower hears only its owner's journal, so nothing wakes it
+        // when the owner dies.
+        if !shared.owner() && cfg!(target_os = "linux") {
             wait = wait.min(FOLLOW_EVERY);
         }
         // Wake when the compaction quiet window closes while enough is
