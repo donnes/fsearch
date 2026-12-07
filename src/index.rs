@@ -94,7 +94,6 @@ pub struct Index {
     counts: std::sync::OnceLock<[[u32; CLASSES]; 2]>,
     top_prior: std::sync::OnceLock<i8>,
     max_mtime: std::sync::OnceLock<u32>,
-    dir_names: std::sync::OnceLock<Vec<u64>>,
     by_key: std::sync::OnceLock<ByKey>,
 }
 
@@ -313,6 +312,7 @@ fn unpack_into(p: &[u8], v: &mut Vec<u8>) -> usize {
     n
 }
 
+/// A packed name's text (see `PACKED`), zeros after it to 64 bytes.
 fn unpack(p: &[u8]) -> Name<'static> {
     let mut v = Vec::with_capacity(2 * p.len() + 64);
     let n = unpack_into(p, &mut v);
@@ -464,16 +464,9 @@ impl Index {
     sec!(dir_prior, Sec::DirPrior, i8, d);
     runs!(dir_parent, Sec::DirParent);
 
+    /// Every dir's entry, for walks over many.
     pub fn dir_entries(&self) -> Runs<'_> {
         self.runs(Sec::DirEntry)
-    }
-
-    pub fn runs_dir_start(&self) -> Runs<'_> {
-        self.runs(Sec::DirStart)
-    }
-
-    pub fn runs_dir_len(&self) -> Runs<'_> {
-        self.runs(Sec::DirLen)
     }
 
     /// Every dir's parent, for walks over many.
@@ -515,10 +508,12 @@ impl Index {
         &self.name_bits()[b * self.words..][..self.words]
     }
 
+    /// How many names have each char class: a query checks rare ones first.
     pub fn class_counts(&self) -> &[u32; CLASSES] {
         &self.all_counts()[0]
     }
 
+    /// How many names have each char class at least twice.
     pub fn double_counts(&self) -> &[u32; CLASSES] {
         &self.all_counts()[1]
     }
@@ -528,7 +523,7 @@ impl Index {
     }
 
     #[inline]
-    pub fn class_count(&self, c: usize) -> u32 {
+    pub(crate) fn class_count(&self, c: usize) -> u32 {
         use std::sync::atomic::Ordering::Relaxed;
         let v = self.class_counts[c].load(Relaxed);
         if v != u32::MAX {
@@ -551,7 +546,7 @@ impl Index {
     }
 
     #[inline]
-    pub fn double_count(&self, c: usize) -> u32 {
+    pub(crate) fn double_count(&self, c: usize) -> u32 {
         use std::sync::atomic::Ordering::Relaxed;
         let v = self.double_counts[c].load(Relaxed);
         if v != u32::MAX {
@@ -599,22 +594,11 @@ impl Index {
         *self.top_prior.get_or_init(|| self.name_prior().iter().copied().max().unwrap_or(0))
     }
 
-    pub fn max_mtime(&self) -> u32 {
+    pub(crate) fn max_mtime(&self) -> u32 {
         *self.max_mtime.get_or_init(|| self.zones().iter().map(|z| z.max_mtime).max().unwrap_or(0))
     }
 
-    pub fn dir_names(&self) -> &[u64] {
-        self.dir_names.get_or_init(|| {
-            let mut bits = vec![0u64; self.words];
-            let (de, en) = (self.dir_entries(), self.ent_names());
-            for d in 1..self.d {
-                let k = en.get(de.get(d) as usize) as usize;
-                bits[k >> 6] |= 1 << (k & 63);
-            }
-            bits
-        })
-    }
-
+    /// The names with the highest keys (see `ByKey`).
     pub fn by_key(&self) -> &ByKey {
         self.by_key.get_or_init(|| {
             const WANT: usize = 1 << 14;
@@ -623,6 +607,7 @@ impl Index {
             for x in info {
                 count[(x.key as i32 + 128) as usize] += 1;
             }
+            // The lowest key such that all names at or above it fit.
             let (mut cover, mut n) = (i8::MAX as i32 + 1, 0);
             while cover > i8::MIN as i32 && n + count[(cover - 1 + 128) as usize] <= WANT {
                 cover -= 1;
@@ -668,7 +653,7 @@ impl Index {
     }
 
     #[inline]
-    pub fn uname_into<'a>(&'a self, id: u32, buf: &'a mut Vec<u8>) -> (&'a [u8], Option<&'a [u8; 64]>) {
+    pub(crate) fn uname_into<'a>(&'a self, id: u32, buf: &'a mut Vec<u8>) -> (&'a [u8], Option<&'a [u8; 64]>) {
         let (a, b) = self.name_span(id);
         let s = &self.names()[a..b];
         if s.first() != Some(&PACKED) {
@@ -793,6 +778,8 @@ impl Index {
         }
     }
 
+    /// The folders holding a regular file called `name`. (A name is stored
+    /// once: its id is found first, then the entries that carry it.)
     pub fn holding(&self, name: &[u8]) -> Vec<Vec<u8>> {
         if self.u == 0 || name.is_empty() {
             return Vec::new();
@@ -1074,11 +1061,16 @@ impl Index {
         starts.sort_unstable_by_key(|&k| dir_start[k as usize]);
         let nblocks = starts.len() + 1;
         let dir_parent: Vec<u32> = dir_entry.iter().map(|&e| parent[e as usize]).collect();
+        // Sizes, mtimes and the per-dir arrays go in `Runs`.
         let runs: [&[u32]; 7] = [&enc, &mtime[..n], &dir_entry, &dir_start, &dir_len, &end, &dir_parent];
         let shapes = runs.map(run_shapes);
         let run_words = shapes.each_ref().map(|s| s.iter().map(|r| r.1 as usize).sum());
+        // Name offsets in u16s past a u32 per group of names: 32 a group
+        // unless names so long that its span overflows a u16.
         let shift = (0..=5).rev().find(|&s| soff.chunks(1 << s).all(|c| c[c.len() - 1] - c[0] <= u16::MAX as u32)).unwrap();
 
+        // Write the blob, freeing each array once its last reader is done:
+        // the build's peak is here, the blob beside the arrays it copies.
         let (off, total) = layout(&section_lens(n, d, u, stored_len, nblocks, shift, run_words));
         let mut m = MmapMut::map_anon(total).expect("anon map");
         let at = |s: Sec| off[s as usize]..;
@@ -1086,14 +1078,11 @@ impl Index {
         {
             let nb_len = words * NBITMAPS * 8;
             if words > 0 {
-                m[off[Sec::NameBits as usize]..off[Sec::NameBits as usize] + nb_len]
-                    .par_chunks_mut(words * 8)
-                    .enumerate()
-                    .for_each(|(b, out)| {
-                        for w in 0..words {
-                            out[w * 8..w * 8 + 8].copy_from_slice(&by_block[w * NBITMAPS + b].to_ne_bytes());
-                        }
-                    });
+                m[off[Sec::NameBits as usize]..off[Sec::NameBits as usize] + nb_len].par_chunks_mut(words * 8).enumerate().for_each(|(b, out)| {
+                    for w in 0..words {
+                        out[w * 8..w * 8 + 8].copy_from_slice(&by_block[w * NBITMAPS + b].to_ne_bytes());
+                    }
+                });
             }
         }
         drop(by_block);
@@ -1111,7 +1100,7 @@ impl Index {
         }
         drop(packed_chunks);
         put_bits_par(&mut m[at(Sec::EntName)], &ent_name, width(u));
-        put_bits_par_u8(&mut m[at(Sec::Kind)], &kind[..n], 4);
+        put_nibbles_par(&mut m[at(Sec::Kind)], &kind[..n]);
         let mut bits = vec![0u64; n.div_ceil(64)];
         for s in std::iter::once(0).chain(starts.iter().map(|&k| dir_start[k as usize])) {
             bits[s as usize / 64] |= 1 << (s % 64);
@@ -1186,18 +1175,15 @@ impl Index {
         {
             const NI_SIZE: usize = std::mem::size_of::<NameInfo>();
             let ni_len = u * NI_SIZE;
-            m[off[Sec::NameInfo as usize]..off[Sec::NameInfo as usize] + ni_len]
-                .par_chunks_mut(NI_SIZE * 4096)
-                .enumerate()
-                .for_each(|(c, out)| {
-                    let a = c * 4096;
-                    let b = (a + 4096).min(u);
-                    for k in a..b {
-                        let ni = NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k]);
-                        let dst = &mut out[(k - a) * NI_SIZE..(k - a + 1) * NI_SIZE];
-                        dst.copy_from_slice(as_bytes(std::slice::from_ref(&ni)));
-                    }
-                });
+            m[off[Sec::NameInfo as usize]..off[Sec::NameInfo as usize] + ni_len].par_chunks_mut(NI_SIZE * 4096).enumerate().for_each(|(c, out)| {
+                let a = c * 4096;
+                let b = (a + 4096).min(u);
+                for k in a..b {
+                    let ni = NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k]);
+                    let dst = &mut out[(k - a) * NI_SIZE..(k - a + 1) * NI_SIZE];
+                    dst.copy_from_slice(as_bytes(std::slice::from_ref(&ni)));
+                }
+            });
         }
         let (table, slots) = ext_slots(&unames, &uoff);
         put(&mut m[at(Sec::NameExt)], &slots);
@@ -1242,7 +1228,6 @@ impl Index {
             counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
             max_mtime: std::sync::OnceLock::new(),
-            dir_names: std::sync::OnceLock::new(),
             by_key: std::sync::OnceLock::new(),
         })
     }
@@ -1277,6 +1262,8 @@ impl Index {
         self.map.len()
     }
 
+    /// Fault in the arrays every query scans so the first one is fast; the
+    /// rest (sizes, mtimes, dir tables) page in on demand.
     pub fn prefault(&self) {
         let start = self.off[Sec::NameBits as usize];
         let end = self.off[Sec::Size as usize];
@@ -1285,6 +1272,8 @@ impl Index {
             sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
         }
         std::hint::black_box(sum);
+        // Built here rather than by the first search that needs them (~5
+        // ms each), which after a compaction would be the next keystroke.
         for c in 0..CLASSES {
             self.class_count(c);
             self.double_count(c);
@@ -1502,24 +1491,21 @@ fn put_bits_par(out: &mut [u8], v: &[u32], w: u32) {
     });
 }
 
-fn put_bits_par_u8(out: &mut [u8], v: &[u8], w: u32) {
-    if w == 0 || v.is_empty() {
+/// Write 4-bit values into zeroed `out` in parallel.
+fn put_nibbles_par(out: &mut [u8], v: &[u8]) {
+    if v.is_empty() {
         return;
     }
     const ITEMS: usize = 64 * 512;
-    let chunk_bytes = (ITEMS * w as usize) / 8;
-    let total = bits_len(v.len(), w);
+    let chunk_bytes = ITEMS / 2;
+    let total = bits_len(v.len(), 4);
     out[..total].par_chunks_mut(chunk_bytes).zip(v.par_chunks(ITEMS)).for_each(|(dst, src)| {
-        if w == 4 {
-            let pairs = src.len() / 2;
-            for j in 0..pairs {
-                dst[j] = (src[j * 2] & 0xf) | ((src[j * 2 + 1] & 0xf) << 4);
-            }
-            if src.len() & 1 != 0 {
-                dst[pairs] = src[pairs * 2] & 0xf;
-            }
-        } else {
-            put_bits(dst, src.iter().map(|&x| x as u32), w);
+        let pairs = src.len() / 2;
+        for j in 0..pairs {
+            dst[j] = (src[j * 2] & 0xf) | ((src[j * 2 + 1] & 0xf) << 4);
+        }
+        if src.len() & 1 != 0 {
+            dst[pairs] = src[pairs * 2] & 0xf;
         }
     });
 }
@@ -1551,6 +1537,7 @@ impl Runs<'_> {
     }
 }
 
+/// Each run's minimum and width (see `Runs`).
 fn run_shapes(v: &[u32]) -> Vec<(u32, u32)> {
     let shape = |c: &[u32]| c.iter().fold((u32::MAX, 0), |(lo, hi), &x| (lo.min(x), hi.max(x)));
     if v.len() < 4096 {
@@ -1559,6 +1546,7 @@ fn run_shapes(v: &[u32]) -> Vec<(u32, u32)> {
     v.par_chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect()
 }
 
+/// Write `v` into zeroed `out` as `Runs` of these `run_shapes`.
 fn put_runs_par(out: &mut [u8], v: &[u32], shapes: &[(u32, u32)]) {
     let hdr_words = shapes.len() + 1;
     let mut offs = Vec::with_capacity(shapes.len() + 1);
@@ -1922,14 +1910,8 @@ mod tests {
             assert_eq!(idx.double_counts()[c], expected_dbl);
         }
 
-        // max_mtime, dir_names, name_prior, and by_key invariants.
+        // max_mtime, name_prior, and by_key invariants.
         assert_eq!(idx.max_mtime(), 1_700_000_000);
-        let dn = idx.dir_names();
-        for k in 0..idx.u {
-            let has_dir = idx.ents(k as u32).any(|e| e != 0 && idx.kind(e as usize) & 3 == KIND_DIR);
-            let bit = (dn[k / 64] >> (k % 64)) & 1 != 0;
-            assert_eq!(bit, has_dir, "dir_names mismatch for name id {k}");
-        }
         // Duplicate name entries must be ordered by descending parent prior, then ascending entry id.
         let shared_id = (0..idx.u as u32).find(|&k| &*idx.uname(k) == b"shared.txt").unwrap();
         let ents: Vec<u32> = idx.ents(shared_id).collect();
@@ -1941,5 +1923,69 @@ mod tests {
         // by_key counting sort keeps descending order of key.
         let bk = idx.by_key();
         assert!(bk.list.windows(2).all(|w| w[0].0 >= w[1].0));
+    }
+
+    #[test]
+    fn parallel_build_crosses_chunk_thresholds() {
+        let mut ls = Vec::new();
+        let push = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, size: u64, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size, mtime, child });
+        };
+        let mut rn = Vec::new();
+        let mut re = Vec::new();
+        push(&mut rn, &mut re, b"home", KIND_DIR, 0, 100, 1);
+        push(&mut rn, &mut re, b"node_modules", KIND_DIR, 0, 100, 2);
+        push(&mut rn, &mut re, b"Applications", KIND_DIR, 0, 100, 3);
+        ls.push(Listing { id: 0, names: rn, ents: re });
+
+        // 3 dirs x 6,000 files = 18,000 entries (> 16,384 for put_bits_par / put_runs_par,
+        // > 4,096 unique names for PACK_CHUNK / SORT_CHUNK / run_shapes).
+        for (dir_id, base_mtime) in [(1u32, 1_700_000_000u32), (2, 1_600_000_000), (3, 1_650_000_000)] {
+            let mut names = Vec::new();
+            let mut ents = Vec::new();
+            for i in 0..6_000u32 {
+                let nm = if i % 50 == 0 {
+                    format!("deadbeef0123456789abcdef{:08x}.dat", i)
+                } else if i < 2_000 {
+                    format!("dup_{i:04}.rs")
+                } else {
+                    format!("uniq_{dir_id}_{i:04}.txt")
+                };
+                let kind = if i % 17 == 0 { crate::walk::KIND_LINK } else { KIND_FILE };
+                push(&mut names, &mut ents, nm.as_bytes(), kind, (i as u64) * 16, base_mtime + i, NONE);
+            }
+            ls.push(Listing { id: dir_id, names, ents });
+        }
+        let idx = Index::build(ls, 99, 1_700_006_000, b"/home");
+        assert_eq!(idx.n, 1 + 3 + 18_000);
+        assert!(idx.u > 12_000);
+        assert_eq!(idx.max_mtime(), 1_700_005_999);
+        // Spot-check packed hex name, multi-dir dup sorting by prior, and lookup roundtrip.
+        let mut p = Vec::new();
+        for probe in [
+            b"/home/dup_0005.rs".as_slice(),
+            b"/node_modules/dup_0005.rs",
+            b"/Applications/deadbeef0123456789abcdef00000032.dat",
+            b"/home/uniq_1_5999.txt",
+        ] {
+            let e = idx.lookup(probe).unwrap();
+            idx.path(e as usize, &mut p);
+            assert_eq!(p.as_slice(), probe);
+        }
+        let dup_id = idx.ent_name(idx.lookup(b"/home/dup_0005.rs").unwrap() as usize);
+        let priors: Vec<i8> = idx.ents(dup_id).map(|e| idx.dir_prior()[idx.parent(e as usize) as usize]).collect();
+        assert_eq!(priors.len(), 3);
+        assert!(priors.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(idx.name_prior()[dup_id as usize], priors[0]);
+
+        // Verify put_nibbles_par matches put_bits across odd lengths and chunk boundaries.
+        let vals: Vec<u8> = (0..40_003).map(|i| (i % 16) as u8).collect();
+        let mut a = vec![0u8; bits_len(vals.len(), 4)];
+        let mut b = vec![0u8; bits_len(vals.len(), 4)];
+        put_nibbles_par(&mut a, &vals);
+        put_bits(&mut b, vals.iter().map(|&x| x as u32), 4);
+        assert_eq!(a, b);
     }
 }

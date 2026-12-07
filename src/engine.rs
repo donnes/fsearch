@@ -38,6 +38,9 @@ fn scan_threads() -> usize {
         8
     }
 }
+/// Brief delay before background prefaulting on startup so an immediate first
+/// search does not contend on mmap page faults.
+const PREFAULT_DELAY: Duration = Duration::from_millis(15);
 const CONTENT_QUIET: Duration = Duration::from_secs(2);
 const CONTENT_MAX_WAIT: Duration = Duration::from_secs(300);
 /// How often a follower checks whether it can take over or reload.
@@ -392,7 +395,7 @@ impl Engine {
                 z.seed(&l.base);
             }
             if replay.is_some() {
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::sleep(PREFAULT_DELAY);
             }
             if let Some(l) = s.live.read().unwrap().as_ref() {
                 l.base.prefault();

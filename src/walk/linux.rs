@@ -31,10 +31,9 @@ const ELSEWHERE: &[&[u8]] = &[b"/mnt", b"/media", b"/run", b"/proc", b"/sys", b"
 
 #[inline]
 fn stat_at(dir: i32, name: &CStr, flags: i32) -> Option<libc::statx> {
-    let mut s = std::mem::MaybeUninit::<libc::statx>::uninit();
+    let mut s: libc::statx = unsafe { std::mem::zeroed() };
     let flags = flags | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC;
-    // Safety: Linux statx(2) zero-initializes and writes the entire struct on success.
-    (unsafe { libc::statx(dir, name.as_ptr(), flags, MASK, s.as_mut_ptr()) } == 0).then(|| unsafe { s.assume_init() })
+    (unsafe { libc::statx(dir, name.as_ptr(), flags, MASK, &mut s) } == 0).then_some(s)
 }
 
 /// The mount ids of the local disk's own mounts.
@@ -117,7 +116,7 @@ fn entries(batch: &[u8]) -> impl Iterator<Item = (&CStr, u8)> {
 }
 
 pub(super) fn list_fd(fd: i32, l: &mut Listing) {
-    let mut here: Option<Option<libc::statx>> = None;
+    let Some(here) = stat_at(fd, c"", libc::AT_EMPTY_PATH) else { return };
     batches(fd, |batch| {
         ENTS.with_borrow_mut(|ents| {
             ents.clear();
@@ -125,11 +124,14 @@ pub(super) fn list_fd(fd: i32, l: &mut Listing) {
             let mut bytes = 0usize;
             while p + 19 <= batch.len() {
                 let len = u16::from_ne_bytes([batch[p + 16], batch[p + 17]]) as usize;
+                let rec_end = p.saturating_add(len);
+                if len < 19 || rec_end > batch.len() {
+                    break;
+                }
                 let d_type = batch[p + 18];
                 let name_start = p + 19;
-                let rec_end = p + len;
                 p = rec_end;
-                let nlen = memchr::memchr(0, &batch[name_start..rec_end]).unwrap_or(0);
+                let Some(nlen) = memchr::memchr(0, &batch[name_start..rec_end]) else { continue };
                 let nb = &batch[name_start..name_start + nlen];
                 if nb == b"." || nb == b".." {
                     continue;
@@ -137,6 +139,8 @@ pub(super) fn list_fd(fd: i32, l: &mut Listing) {
                 ents.push((name_start, nlen, d_type));
                 bytes += nlen;
             }
+            // Size the listing exactly, as on macOS: growth slack adds up over
+            // millions of entries.
             l.ents.reserve_exact(ents.len());
             l.names.reserve_exact(bytes);
             for &(name_start, nlen, d_type) in ents.iter() {
@@ -146,24 +150,21 @@ pub(super) fn list_fd(fd: i32, l: &mut Listing) {
                     Some(s) => {
                         let kind = match s.stx_mode as u32 & libc::S_IFMT {
                             libc::S_IFREG => KIND_FILE,
-                            libc::S_IFDIR => {
-                                let h = *here.get_or_insert_with(|| stat_at(fd, c"", libc::AT_EMPTY_PATH));
-                                if h.is_some_and(|h| crosses(&h, &s)) { KIND_DIR } else { KIND_DIR | FLAG_MOUNT }
-                            }
+                            libc::S_IFDIR if crosses(&here, &s) => KIND_DIR,
+                            libc::S_IFDIR => KIND_DIR | FLAG_MOUNT,
                             libc::S_IFLNK => KIND_LINK,
                             _ => KIND_OTHER,
                         };
                         let size = if kind & 3 == KIND_DIR { 0 } else { s.stx_size };
                         (kind, size, s.stx_mtime.tv_sec.clamp(0, u32::MAX as i64) as u32)
                     }
+                    // Gone since the folder was read.
                     None if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) => continue,
+                    // Not ours to stat (a folder we may read but not search): the name, at least.
                     None => (
                         match d_type {
                             libc::DT_REG => KIND_FILE,
-                            libc::DT_DIR => {
-                                let h = *here.get_or_insert_with(|| stat_at(fd, c"", libc::AT_EMPTY_PATH));
-                                if h.is_some() { KIND_DIR } else { KIND_DIR | FLAG_MOUNT }
-                            }
+                            libc::DT_DIR => KIND_DIR,
                             libc::DT_LNK => KIND_LINK,
                             _ => KIND_OTHER,
                         },
@@ -200,15 +201,11 @@ pub fn is_mount(path: &[u8]) -> bool {
 /// is a fraction of `list_fd`'s cost.
 pub(crate) fn subdirs(fd: i32) -> (Vec<CString>, bool) {
     let (mut dirs, mut tagged) = (Vec::new(), false);
-    let mut here: Option<Option<libc::statx>> = None;
+    let Some(here) = stat_at(fd, c"", libc::AT_EMPTY_PATH) else { return (dirs, tagged) };
     batches(fd, |batch| {
         for (name, d_type) in entries(batch) {
             tagged |= d_type == libc::DT_REG && name.to_bytes() == CACHE_TAG;
-            if (d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN)
-                && stat_at(fd, name, 0).is_some_and(|s| {
-                    is_dir(&s) && (*here.get_or_insert_with(|| stat_at(fd, c"", libc::AT_EMPTY_PATH))).is_some_and(|h| crosses(&h, &s))
-                })
-            {
+            if (d_type == libc::DT_DIR || d_type == libc::DT_UNKNOWN) && stat_at(fd, name, 0).is_some_and(|s| is_dir(&s) && crosses(&here, &s)) {
                 dirs.push(name.to_owned());
             }
         }

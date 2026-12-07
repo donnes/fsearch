@@ -408,10 +408,22 @@ fn finish_dir<'s>(s: &Scope<'s>, mut fd: i32, mut path: Option<Vec<u8>>, mut id:
     }
 }
 
+/// Push `l`, the listing of `fd`, and scan its folders.
 fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, l: Listing, ctx: &'s Ctx) {
     if let Some((next_fd, next_path, next_id)) = descend_step(s, fd, path, l, ctx) {
         finish_dir(s, next_fd, next_path, next_id, ctx);
     }
+}
+
+fn open_child(parent_fd: i32, name: &CString, path: Option<&Vec<u8>>) -> i32 {
+    let cfd = unsafe { libc::openat(parent_fd, name.as_ptr(), OPEN_DIR) };
+    if cfd < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        && let Some(p) = path
+    {
+        DENIED.lock().unwrap().push(p.clone());
+    }
+    cfd
 }
 
 /// Push `l`, spawn all but one child directory, and return the last child to
@@ -430,6 +442,7 @@ fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listin
             }
             e.child = ctx.next_id.fetch_add(1, Ordering::Relaxed);
             let name = CString::new(name).unwrap_or_default();
+            // (With paths tracked, opening is how refusals get recorded.)
             if maybe_empty && child_path.is_none() && entry_count(fd, &name) == Some(0) {
                 empty.push(e.child);
             } else {
@@ -446,39 +459,21 @@ fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listin
         return None;
     };
     if kids.is_empty() {
-        let cfd = unsafe { libc::openat(fd, last_name.as_ptr(), OPEN_DIR) };
+        let cfd = open_child(fd, &last_name, last_path.as_ref());
         unsafe { libc::close(fd) };
-        if cfd < 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-            && let Some(p) = &last_path
-        {
-            DENIED.lock().unwrap().push(p.clone());
-        }
         return Some((cfd, last_path, last_cid));
     }
     let me = std::sync::Arc::new(Fd(fd));
     for (name, cid, child_path) in kids {
         let parent = me.clone();
         s.spawn(move |s| {
-            let cfd = unsafe { libc::openat(parent.0, name.as_ptr(), OPEN_DIR) };
+            let cfd = open_child(parent.0, &name, child_path.as_ref());
             drop(parent);
-            if cfd < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                && let Some(p) = &child_path
-            {
-                DENIED.lock().unwrap().push(p.clone());
-            }
             finish_dir(s, cfd, child_path, cid, ctx);
         });
     }
-    let cfd = unsafe { libc::openat(me.0, last_name.as_ptr(), OPEN_DIR) };
+    let cfd = open_child(me.0, &last_name, last_path.as_ref());
     drop(me);
-    if cfd < 0
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        && let Some(p) = &last_path
-    {
-        DENIED.lock().unwrap().push(p.clone());
-    }
     Some((cfd, last_path, last_cid))
 }
 

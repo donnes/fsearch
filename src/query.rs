@@ -289,7 +289,16 @@ impl<'a> TokenBits<'a> {
 /// rather than the bitmaps): the same hit, or None for the same names.
 /// `joined` is `q.joined()`.
 #[allow(clippy::too_many_arguments)]
-fn name_hit(idx: &Index, q: &Query, pos: &[&Token], neg: &[&Token], joined: &[u8], re: Option<&regex::bytes::Regex>, k: u32, buf: &mut Vec<u8>) -> Option<NameHit> {
+fn name_hit(
+    idx: &Index,
+    q: &Query,
+    pos: &[&Token],
+    neg: &[&Token],
+    joined: &[u8],
+    re: Option<&regex::bytes::Regex>,
+    k: u32,
+    buf: &mut Vec<u8>,
+) -> Option<NameHit> {
     let (name, wide) = idx.uname_into(k, buf);
     let m = crate::index::name_mask(name);
     let mut h = NameHit { score: 0, bits: 0, flags: name_flags(name), best: [0; 4] };
@@ -1195,7 +1204,26 @@ const FULL: i32 = 100 + DOT_WHOLE;
 /// fzf-v1 style: leftmost-ending match, shrunk from the right, then scored
 /// with boundary/camel/consecutive bonuses. Returns None when no match.
 pub fn fuzzy_score(name: &[u8], q: &[u8]) -> Option<i32> {
+    #[cfg(target_arch = "x86_64")]
+    if q.iter().any(u8::is_ascii_uppercase) {
+        return fuzzy_score_scalar(name, q, FULL);
+    }
     fuzzy_score_capped(name, None, q, FULL)
+}
+
+#[cfg(any(target_arch = "x86_64", test))]
+fn fuzzy_score_scalar(name: &[u8], q: &[u8], cap: i32) -> Option<i32> {
+    if let Some(s) = prefix_score(name, q, cap) {
+        return Some(s);
+    }
+    let mut end = 0;
+    let mut from = 0;
+    for &c in q {
+        end = from + find_folded(&name[from..], c)?;
+        from = end + 1;
+    }
+    let next = |k: usize, from: usize, to: usize| Some(from + find_folded(&name[from..=to], q[k])?);
+    fuzzy_from(name, q, cap, end, next, |k, to| rfind_folded(&name[..to], q[k]))
 }
 
 /// A name's 64 bytes in the index from its start, if it is no longer
@@ -1331,6 +1359,7 @@ impl Folded {
     }
 }
 
+/// `Folded` without NEON/SSE2: the same masks, a byte at a time.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
 struct Folded {
     b: [u8; 64],
@@ -1353,6 +1382,10 @@ impl Folded {
     }
 }
 
+/// `fuzzy_score_capped` past the prefix test, for a name of at most 64
+/// bytes starting `src`: each query byte's places in the name as one
+/// 64-bit mask (`Folded`) stand in for memchr's scans, which cost several
+/// times more per name tried.
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn fuzzy_masked(name: &[u8], src: &[u8; 64], q: &[u8], cap: i32) -> Option<i32> {
     let f = Folded::new(src, name.len());
@@ -1574,7 +1607,14 @@ fn one_edit_deep(w: &[u8], q: &[u8]) -> Option<usize> {
         return Some(q.len() - 1);
     }
     if i < w.len() {
-        if !qd && i + 1 < q.len() && i + 1 < w.len() && !q[i + 1].is_ascii_digit() && fold(w[i]) == q[i + 1] && fold(w[i + 1]) == q[i] && eq(&w[i + 2..], &q[i + 2..]) {
+        if !qd
+            && i + 1 < q.len()
+            && i + 1 < w.len()
+            && !q[i + 1].is_ascii_digit()
+            && fold(w[i]) == q[i + 1]
+            && fold(w[i + 1]) == q[i]
+            && eq(&w[i + 2..], &q[i + 2..])
+        {
             return Some(q.len());
         }
         let wd = w[i].is_ascii_digit();
@@ -1588,10 +1628,13 @@ fn one_edit_deep(w: &[u8], q: &[u8]) -> Option<usize> {
     None
 }
 
+/// `typo_score` for a deep token (`Token::deep`): at most `k` typos (see
+/// `edits`), the first letter's too.
 fn deep_typo_score(name: &[u8], wide: Wide, spaced: bool, q: &[u8], k: u32) -> Option<i32> {
     if q.len() > 64 {
         return None;
     }
+    // The first 63 bytes, so that every end of a match is a bit.
     let n = name.len().min(63);
     let off = (name.len() > 1 && name[0] == b'.') as usize;
     if k == 1 {
@@ -1833,6 +1876,14 @@ impl TopK {
     }
 }
 
+/// `f(state, i)` for each `i` in `0..n`, results in order, on the pool: the
+/// calling thread starts at once, taking items in order from a shared
+/// counter; one helper is queued, and each helper once running queues the
+/// next before it takes items too. Threads asleep wake one after another off
+/// the caller's path, and a helper that runs after the items are gone (the
+/// caller runs any still queued when it is done) returns at once: no one
+/// waits for a thread to wake, and no thread sits on a share of the work
+/// while it does. `state` is each thread's scratch.
 fn par_each<S, T: Send>(n: usize, state: impl Fn() -> S + Sync, f: impl Fn(&mut S, usize) -> T + Sync) -> Vec<T> {
     par_each_cap(n, usize::MAX, state, f)
 }
@@ -1857,6 +1908,7 @@ fn par_each_cap<S, T: Send>(n: usize, cap: usize, state: impl Fn() -> S + Sync, 
             unsafe { out.set(i, Some(f(&mut st, i))) };
         }
     };
+    // Helpers still to queue (each one queues the next).
     let left = AtomicUsize::new((workers - 1).min(n.saturating_sub(1)));
     fn helper<'s>(s: &rayon::Scope<'s>, left: &'s AtomicUsize, next: &'s AtomicUsize, n: usize, work: &'s (dyn Fn() + Sync)) {
         s.spawn(move |s| {
@@ -1903,6 +1955,11 @@ impl<T> Cells<T> {
     }
 }
 
+/// Top `k` over `0..n` items with keys above `floor`: a few contiguous
+/// pieces per thread, each with its own heap, then one selection over their
+/// survivors (merging heaps pairwise costs more than the scan when `k` is
+/// large). Up to INLINE_VISITS entries to `visit` in all take less time
+/// than waking threads.
 fn top_k_with<S>(
     n: usize,
     k: usize,
@@ -1936,6 +1993,7 @@ fn top_k_with<S>(
             top
         })
     };
+    // A full piece's k-th best already bounds the overall k-th from below.
     let floor = tops.iter().filter(|t| t.buf.len() == k).map(|t| t.floor).max().unwrap_or(0).max(shared.load(Relaxed));
     let mut keys: Vec<u64> = tops.into_iter().flat_map(|t| t.buf).filter(|&x| x >= floor).collect();
     if keys.len() > k {
@@ -1945,6 +2003,7 @@ fn top_k_with<S>(
     keys.into_iter().map(|x| Hit { score: ((x >> 32) as i64 + i32::MIN as i64) as i32, idx: !(x as u32) & !(1 << 31), over: None }).collect()
 }
 
+/// `f` of each piece of `0..words`, in parallel pieces (one if few).
 fn par_words<T: Send>(words: usize, f: impl Fn(std::ops::Range<usize>) -> T + Sync) -> Vec<T> {
     let workers = rayon::current_num_threads();
     let pieces = if words <= INLINE_WORDS { 1 } else { workers * 2 };
@@ -2290,12 +2349,6 @@ impl Searcher<'_> {
         {
             return hits;
         }
-        let try_pair = pos.len() == 2
-            && !FULL_PASS.load(std::sync::atomic::Ordering::Relaxed)
-            && !pos.iter().all(|t| t.text.len() <= 4 && t.text.iter().all(u8::is_ascii_alphabetic));
-        if try_pair && let Some(hits) = self.pair_search(q, &pos, &neg, lo, hi, ranges) {
-            return hits;
-        }
         if ranges.is_none()
             && let Some(hits) = self.spread(q, &pos, &neg, lo, hi)
         {
@@ -2315,7 +2368,7 @@ impl Searcher<'_> {
 
         let memo = if s.need_dirs { Some(lazy(&scored.memo, || self.dir_tokens(&scored.names))) } else { None };
         let whole = [(lo as u32, hi as u32)];
-        s.full(ranges.unwrap_or(&whole), memo.map(|m| m.as_slice()), 0)
+        s.full(ranges.unwrap_or(&whole), memo.map(|m| m.as_slice()))
     }
 
     /// The query's token if `ranked` can answer it: one fuzzy token (and any
@@ -2395,8 +2448,13 @@ impl Searcher<'_> {
             let flags = name_flags(name) | NF_OK;
             Some(Cand { bound: score as i32 + prior[k as usize] as i32 + tweak(flags), k, score, flags })
         };
+        // The cheap bound: 24 per char + 8 (16 less if the token starts with
+        // a delimiter, which takes no boundary bonus), plus the placement
+        // bonus its length and stem leave possible if the name starts with
+        // the token's first byte, plus its key.
         let (m, t0) = (t.text.len() as i32, t.text[0]);
         let base = 24 * m + 8 - if class(t0) == Class::Delim { 16 } else { 0 } - rec_slack;
+        let base_key = base + if t.deep { 20 } else { 0 };
         let typo_base = 24 * m + 2 - rec_slack;
         let cheap = |x: crate::index::NameInfo| {
             base + x.key as i32
@@ -2532,11 +2590,11 @@ impl Searcher<'_> {
                 hist.iter_mut().zip(h).for_each(|(a, &b)| *a += b as usize);
             }
             for (key, &n) in (by_key.cover..=i8::MAX as i32).zip(&by_key.counts) {
-                hist[bin(base + key)] += n as usize;
+                hist[bin(base_key + key)] += n as usize;
             }
             let mut taken: Vec<usize> = parts.iter().map(|(items, _)| items.iter().take_while(|x| bin(x.0) >= top).count()).collect();
             let done = |floor: i32, top: usize| floor != i32::MIN && (top == 0 || floor > top as i32 - 1 - BIN0);
-            let least = if complete { 0 } else { bin(base + by_key.cover + 30) };
+            let least = if complete { 0 } else { bin(base_key + by_key.cover + 30) };
             while want <= LAST_BATCH && !done(floor, top) && top > least {
                 let low = if floor == i32::MIN { 0 } else { bin(floor) }.max(least);
                 let (mut cut, mut n) = (top, 0);
@@ -2546,17 +2604,14 @@ impl Searcher<'_> {
                 }
                 let ends: Vec<usize> =
                     parts.iter().zip(&taken).map(|((items, _), &a)| a + items[a..].iter().take_while(|x| bin(x.0) >= cut).count()).collect();
-                let lend = listed + by_key.list[listed..].iter().take_while(|x| bin(base + x.0 as i32) >= cut).count();
+                let lend = listed + by_key.list[listed..].iter().take_while(|x| bin(base_key + x.0 as i32) >= cut).count();
                 let one = |p: usize| {
                     let (re, mut nbuf) = (q.name_re.clone(), Vec::new());
                     let items = &parts[p].0[taken[p]..ends[p]];
                     items
                         .iter()
                         .filter_map(|&(b, k)| {
-                            (b >= floor)
-                                .then(|| score(k, word(k as usize / 64), re.as_ref(), &mut nbuf))
-                                .flatten()
-                                .filter(|c| c.bound >= floor)
+                            (b >= floor).then(|| score(k, word(k as usize / 64), re.as_ref(), &mut nbuf)).flatten().filter(|c| c.bound >= floor)
                         })
                         .collect::<Vec<_>>()
                 };
@@ -2581,36 +2636,40 @@ impl Searcher<'_> {
                     }));
                 } else {
                     let chunks: Vec<&[(i8, u32)]> = slice.chunks(INLINE_NAMES).collect();
-                    let extra = par_each(chunks.len(), || (q.name_re.clone(), Vec::new()), |(re, nbuf), ci| {
-                        chunks[ci]
-                            .iter()
-                            .filter_map(|&(_, k)| {
-                                let (w, i) = (k as usize / 64, k % 64);
-                                if info[k as usize].head == t0 || within(w) >> i & 1 == 0 {
-                                    return None;
-                                }
-                                let x = word(w);
-                                if x.0 >> i & 1 == 0 || bound_of(info[k as usize], x.1 >> i & 1 != 0) < floor {
-                                    return None;
-                                }
-                                score(k, x, re.as_ref(), nbuf).filter(|c| c.bound >= floor)
-                            })
-                            .collect::<Vec<_>>()
-                    });
+                    let extra = par_each(
+                        chunks.len(),
+                        || (q.name_re.clone(), Vec::new()),
+                        |(re, nbuf), ci| {
+                            chunks[ci]
+                                .iter()
+                                .filter_map(|&(_, k)| {
+                                    let (w, i) = (k as usize / 64, k % 64);
+                                    if info[k as usize].head == t0 || within(w) >> i & 1 == 0 {
+                                        return None;
+                                    }
+                                    let x = word(w);
+                                    if x.0 >> i & 1 == 0 || bound_of(info[k as usize], x.1 >> i & 1 != 0) < floor {
+                                        return None;
+                                    }
+                                    score(k, x, re.as_ref(), nbuf).filter(|c| c.bound >= floor)
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    );
                     batch.extend(extra.into_iter().flatten());
                 }
                 (taken, listed) = (ends, lend);
                 (hits, floor, fkey) = best(hits.into_iter().chain(visit(&mut batch, fkey)).collect());
                 top = cut;
                 want *= 4;
-                if tentative && !(done(floor, top) && floor >= base + by_key.cover) || hits.len() < q.limit / 4 && want > FIRST_BATCH * 4 {
+                if tentative && !(done(floor, top) && floor >= base_key + by_key.cover) || hits.len() < q.limit / 4 && want > FIRST_BATCH * 4 {
                     if !complete {
                         break;
                     }
                     return Ok(None);
                 }
             }
-            if done(floor, top) && floor >= base + by_key.cover && (complete || floor > base + by_key.cover + 29) {
+            if done(floor, top) && floor >= base_key + by_key.cover && (complete || floor > base_key + by_key.cover + 29) {
                 return Ok(Some(hits));
             }
             if !complete {
@@ -2621,7 +2680,7 @@ impl Searcher<'_> {
             }
             let scored = |k: usize, b: i32| {
                 let x = info[k];
-                if x.head == t0 { bin(b) >= top } else { x.key as i32 >= by_key.cover && bin(base + x.key as i32) >= top }
+                if x.head == t0 { bin(b) >= top } else { x.key as i32 >= by_key.cover && bin(base_key + x.key as i32) >= top }
             };
             let mut rest = par_each(
                 idx.words.div_ceil(CHUNK_WORDS),
@@ -2713,7 +2772,7 @@ impl Searcher<'_> {
         let mut tb_cache = vec![(0u64, 0u64, 0u64); idx.words];
         let workers = rayon::current_num_threads();
         let pieces = if idx.words <= INLINE_WORDS { 1 } else { workers * 2 };
-        let step = idx.words.div_ceil(pieces);
+        let step = idx.words.div_ceil(pieces).max(1);
         let cache_chunks = Cells::new(tb_cache.chunks_mut(step).map(Some));
         let piece = |p: usize| {
             let (mut got, mut h) = (Vec::new(), vec![0u32; BINS]);
@@ -3133,457 +3192,11 @@ impl Searcher<'_> {
             (p0, (0..idx.d as u32).filter(|&d| prior[d as usize] as i32 > p0).collect())
         })
     }
-
-    fn dir_names_set(&self) -> &NameSet {
-        self.live.names_cache.dir_names.get_or_init(|| NameSet::new(self.live.base.dir_names().to_vec()))
-    }
-
-    fn pair_search(&self, q: &Query, pos: &[&Token], neg: &[&Token], lo: usize, hi: usize, ranges: Option<&[(u32, u32)]>) -> Option<Vec<Hit>> {
-        let idx = &self.live.base;
-        if q.limit == 0 {
-            return Some(Vec::new());
-        }
-        if q.scope.is_some() && hi - lo <= idx.u / 4 {
-            return None;
-        }
-        let key = NameKey::of(q, None);
-        if self.live.names_cache.last.lock().unwrap().as_ref().is_some_and(|p| key.narrows(&p.key)) {
-            return None;
-        }
-        let (t0, t1) = (pos[0], pos[1]);
-        let u = idx.u as f64;
-        let guess = |t: &Token| {
-            let twice = crate::index::doubled(&t.text);
-            (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| {
-                let cnt = if twice & (1 << c) != 0 { idx.double_count(c) } else { idx.class_count(c) };
-                e * cnt as f64 / u
-            })
-        };
-        if guess(t0).max(guess(t1)) < 80_000.0 || guess(t0).min(guess(t1)) < 2_000.0 {
-            return None;
-        }
-        let (tb0, tb1) = (TokenBits::new(idx, t0), TokenBits::new(idx, t1));
-        let (en, name_prior, dir_prior) = (idx.ent_names(), idx.name_prior(), idx.dir_prior());
-        let space_c = char_bit(b' ').trailing_zeros() as usize;
-        let space = [idx.bitmap(BM_FIRST + space_c), idx.bitmap(BM_SECOND + space_c)];
-        let spaced_of = |w: usize, bit: u32| ((space[0][w] | space[1][w]) >> bit) & 1 != 0;
-        // Step 1: exact DirMemo for every directory by scoring only directory names.
-        let dir_scored = self.score_names(q, pos, neg, None, Some(self.dir_names_set()));
-        let memo = self.dir_tokens(&dir_scored);
-        let none = NameTable::new(Vec::new(), Vec::new(), Vec::new(), 0, false, [i32::MIN; 16], i32::MIN);
-        let scan = Scan::new(q, self.live, &none, 2, true, ranges);
-        let joined = q.joined();
-        let p_lift = if scan.paths.0 != 0 { PATH_HIT } else { 0 };
-        let max_tok = |t: &Token, has_dot: bool| {
-            let l = t.text.len() as i32;
-            match t.mode {
-                Mode::Fuzzy => {
-                    if has_dot {
-                        24 * l + 116 - (l + 1).min(80) / 3
-                    } else {
-                        24 * l + 108 - l.min(80) / 3
-                    }
-                }
-                Mode::Exact => 70 - l.min(80) / 3,
-                Mode::Prefix => 60 - l.min(80) / 3,
-                Mode::Suffix => 50 - l.min(80) / 3,
-            }
-        };
-        let score_pair = |k: u32, x0: (u64, u64, u64), x1: (u64, u64, u64), re: Option<&regex::bytes::Regex>, nbuf: &mut Vec<u8>| -> Option<NameHit> {
-            let (w, bit) = (k as usize >> 6, k & 63);
-            let (name, wide) = idx.uname_into(k, nbuf);
-            let sp = spaced_of(w, bit);
-            let mut h = NameHit { score: 0, bits: 0, flags: name_flags(name), best: [0; 4] };
-            if (x0.0 >> bit) & 1 != 0
-                && let Some(s) = token_score(name, wide, ((x0.1 >> bit) & 1 != 0, (x0.2 >> bit) & 1 != 0, sp), t0)
-            {
-                let s16 = s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                h.bits |= 1;
-                h.score = h.score.saturating_add(s16);
-                h.best[0] = s16.max(0);
-            }
-            if (x1.0 >> bit) & 1 != 0
-                && let Some(s) = token_score(name, wide, ((x1.1 >> bit) & 1 != 0, (x1.2 >> bit) & 1 != 0, sp), t1)
-            {
-                let s16 = s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-                h.bits |= 2;
-                h.score = h.score.saturating_add(s16);
-                h.best[1] = s16.max(0);
-            }
-            if h.bits == 0 {
-                return None;
-            }
-            if h.bits == 3 && !joined.is_empty() {
-                h.score = h.score.saturating_add(spelled(name, &joined) as i16);
-            }
-            if !(q.exts.is_empty() || ext_ok(name, &q.exts))
-                || !q.name_ok(name)
-                || re.is_some_and(|re| !re.is_match(name))
-                || neg.iter().any(|t| token_matches(name, t))
-            {
-                return None;
-            }
-            h.flags |= NF_OK;
-            Some(h)
-        };
-        // Step 2: compute per-word (fits, clean, typo) caches for both tokens once,
-        // and score intersection names (`tb0 & tb1`) in the same parallel pass.
-        let mut tb0_cache = vec![(0u64, 0u64, 0u64); idx.words];
-        let mut tb1_cache = vec![(0u64, 0u64, 0u64); idx.words];
-        let workers = rayon::current_num_threads();
-        let pieces = if idx.words <= INLINE_WORDS { 1 } else { workers * 2 };
-        let step = idx.words.div_ceil(pieces).max(1);
-        let c0 = Cells::new(tb0_cache.chunks_mut(step).map(Some));
-        let c1 = Cells::new(tb1_cache.chunks_mut(step).map(Some));
-        let both_parts = par_each(c0.0.len(), || (q.name_re.clone(), Vec::new()), |(re, nbuf), p| {
-            // Safety: each piece index p is visited once.
-            let s0 = unsafe { c0.take(p) }.unwrap();
-            let s1 = unsafe { c1.take(p) }.unwrap();
-            let base_w = p * step;
-            let len = s0.len();
-            let mut both: Vec<(i32, u32, NameHit)> = Vec::new();
-            let mut off = 0;
-            while off < len {
-                let w = base_w + off;
-                let pair = off + 1 < len;
-                let x0 = if pair { tb0.words::<2>(w) } else { [tb0.word(w), (0, 0, 0)] };
-                let x1 = if pair { tb1.words::<2>(w) } else { [tb1.word(w), (0, 0, 0)] };
-                for j in 0..1 + pair as usize {
-                    s0[off + j] = x0[j];
-                    s1[off + j] = x1[j];
-                    let mut m = x0[j].0 & x1[j].0;
-                    let wj = w + j;
-                    while m != 0 {
-                        let i = m.trailing_zeros();
-                        m &= m - 1;
-                        let k = (wj * 64) as u32 + i;
-                        if let Some(nh) = score_pair(k, x0[j], x1[j], re.as_ref(), nbuf).filter(|h| h.bits == 3) {
-                            let tw = scan.max_rec + if nh.flags & NF_APP != 0 { 25 } else { 0 } - if nh.flags & NF_DOT != 0 { 8 } else { 0 };
-                            let bound = nh.score as i32 + name_prior[k as usize] as i32 + tw + p_lift;
-                            both.push((bound, k, nh));
-                        }
-                    }
-                }
-                off += 1 + pair as usize;
-            }
-            both
-        });
-        drop((c0, c1));
-        let mut both: Vec<(i32, u32, NameHit)> = both_parts.into_iter().flatten().collect();
-        let both_visits: usize = both.iter().map(|&(_, k, _)| idx.ents(k).len()).sum();
-        both.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        let mut hits = top_k_with(
-            both.len(),
-            q.limit,
-            both_visits,
-            0,
-            || (Vec::new(), q.path_re.clone()),
-            |(pbuf, path_re), r, top, shared| {
-                for &(bound, id, nh) in &both[r] {
-                    top.sync(shared);
-                    if entry_key(bound, 0, true) <= top.floor {
-                        break;
-                    }
-                    let tw = scan.max_rec + if nh.flags & NF_APP != 0 { 25 } else { 0 } - if nh.flags & NF_DOT != 0 { 8 } else { 0 };
-                    for e in idx.ents(id) {
-                        let i = e as usize;
-                        if i < lo || i >= hi {
-                            continue;
-                        }
-                        let p = idx.parent(i);
-                        if entry_key(nh.score as i32 + p_lift + dir_prior[p as usize] as i32 + tw, e, true) <= top.floor {
-                            break;
-                        }
-                        let m = memo[p as usize];
-                        if m.bits == u32::MAX {
-                            continue;
-                        }
-                        if let Some(key) = scan.score(i, p, nh, m, top.floor, pbuf, path_re.as_ref()) {
-                            top.push_shared(key, shared);
-                        }
-                    }
-                }
-            },
-        );
-        let fkey_of = |hits: &[Hit]| -> u64 {
-            if hits.len() >= q.limit {
-                hits.iter().map(|h| entry_key(h.score, h.idx, idx.kind(h.idx as usize) & 3 == KIND_FILE)).min().unwrap_or(0)
-            } else {
-                0
-            }
-        };
-        let mut fkey = fkey_of(&hits);
-        let (dot_bm, app_bm, zones) = (idx.bitmap(crate::index::BM_DOT), idx.bitmap(crate::index::BM_APP), idx.zones());
-        let has_dot0 = dot_bm.iter().zip(&tb0_cache).any(|(&d, x)| d & x.0 != 0);
-        let has_dot1 = dot_bm.iter().zip(&tb1_cache).any(|(&d, x)| d & x.0 != 0);
-        let app0: i32 = if app_bm.iter().zip(&tb0_cache).any(|(&a, x)| a & x.0 != 0) { 25 } else { 0 };
-        let app1: i32 = if app_bm.iter().zip(&tb1_cache).any(|(&a, x)| a & x.0 != 0) { 25 } else { 0 };
-        let (max_t0, max_t1) = (max_tok(t0, has_dot0) + app0, max_tok(t1, has_dot1) + app1);
-        // Step 3: partition surviving matching directories by which tokens they supply,
-        // sorted by descending upper bound so the best directories raise the floor immediately.
-        type DirSpan = (i32, u32, u32, u32);
-        let (mut dirs1, mut dirs2, mut dirs3): (Vec<DirSpan>, Vec<DirSpan>, Vec<DirSpan>) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut e1, mut e2, mut e3) = (0usize, 0usize, 0usize);
-        let (mut max_dir0, mut max_dir1) = (0i32, 0i32);
-        let (ds, dl) = (idx.runs_dir_start(), idx.runs_dir_len());
-        for (d, m) in memo.iter().enumerate() {
-            let b = m.bits & 3;
-            if m.bits == u32::MAX || b == 0 {
-                continue;
-            }
-            let len = dl.get(d);
-            if len == 0 {
-                continue;
-            }
-            let s = ds.get(d);
-            let (a, end) = (s.max(lo as u32), (s + len).min(hi as u32));
-            if a >= end {
-                continue;
-            }
-            let dp = dir_prior[d] as i32;
-            let d_rec = if scan.max_rec == 0 {
-                0
-            } else {
-                let (z0, z1) = (a as usize / ZONE, (end as usize - 1) / ZONE);
-                let mt = if z0 == z1 { zones[z0].max_mtime } else { zones[z0..=z1].iter().map(|z| z.max_mtime).max().unwrap_or(0) };
-                recency(mt, scan.now)
-            };
-            let p_parent = m.bits >> 8 & 0xff;
-            match b {
-                1 => {
-                    let da = m.best[0] as i32 * 3 / 4;
-                    let pf = if scan.paths.0 != 0 { path_fit(2, p_parent, scan.paths.0, scan.paths.1) } else { 0 };
-                    let ub = max_t1 + da + dp + d_rec + pf;
-                    if entry_key(ub, a, true) > fkey {
-                        dirs1.push((ub, a, end, d as u32));
-                        e1 += (end - a) as usize;
-                        max_dir0 = max_dir0.max(da);
-                    }
-                }
-                2 => {
-                    let da = m.best[1] as i32 * 3 / 4;
-                    let pf = if scan.paths.0 != 0 { path_fit(1, p_parent, scan.paths.0, scan.paths.1) } else { 0 };
-                    let ub = max_t0 + da + dp + d_rec + pf;
-                    if entry_key(ub, a, true) > fkey {
-                        dirs2.push((ub, a, end, d as u32));
-                        e2 += (end - a) as usize;
-                        max_dir1 = max_dir1.max(da);
-                    }
-                }
-                _ => {
-                    let pf0 = if scan.paths.0 != 0 { path_fit(1, p_parent, scan.paths.0, scan.paths.1) } else { 0 };
-                    let pf1 = if scan.paths.0 != 0 { path_fit(2, p_parent, scan.paths.0, scan.paths.1) } else { 0 };
-                    let ub = (max_t0 + m.best[1] as i32 * 3 / 4 + pf0).max(max_t1 + m.best[0] as i32 * 3 / 4 + pf1) + dp + d_rec;
-                    if entry_key(ub, a, true) > fkey {
-                        dirs3.push((ub, a, end, d as u32));
-                        e3 += (end - a) as usize;
-                    }
-                }
-            }
-        }
-        let merge_hits = |hits: &mut Vec<Hit>, more: Vec<Hit>| -> u64 {
-            if !more.is_empty() {
-                hits.extend(more);
-                if hits.len() > q.limit {
-                    hits.sort_by_cached_key(|h| std::cmp::Reverse(self.sort_key(h)));
-                    hits.truncate(q.limit);
-                }
-            }
-            fkey_of(hits)
-        };
-        let mut both_bits = vec![0u64; idx.words];
-        for &(_, k, _) in &both {
-            both_bits[k as usize >> 6] |= 1 << (k & 63);
-        }
-        let score_single = |k: u32, want_tok: usize, cache: &[(u64, u64, u64)], re: Option<&regex::bytes::Regex>, nbuf: &mut Vec<u8>| -> Option<NameHit> {
-            let (w, bit) = (k as usize >> 6, k & 63);
-            let x = cache[w];
-            let (name, wide) = idx.uname_into(k, nbuf);
-            let may = ((x.1 >> bit) & 1 != 0, (x.2 >> bit) & 1 != 0, spaced_of(w, bit));
-            let s = token_score(name, wide, may, pos[want_tok])?;
-            if !(q.exts.is_empty() || ext_ok(name, &q.exts))
-                || !q.name_ok(name)
-                || re.is_some_and(|re| !re.is_match(name))
-                || neg.iter().any(|t| token_matches(name, t))
-            {
-                return None;
-            }
-            let s16 = s.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
-            let mut best = [0i16; 4];
-            best[want_tok] = s16.max(0);
-            Some(NameHit { score: s16, bits: 1 << want_tok, flags: name_flags(name) | NF_OK, best })
-        };
-        let scan_dir_blocks = |dirs: &mut Vec<(i32, u32, u32, u32)>,
-                               cache_a: &[(u64, u64, u64)],
-                               cache_b: Option<&[(u64, u64, u64)]>,
-                               want_mask: u8,
-                               hits: &mut Vec<Hit>,
-                               mut floor: u64|
-         -> u64 {
-            if dirs.is_empty() {
-                return floor;
-            }
-            dirs.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
-            let score_k = |k: u32, re: Option<&regex::bytes::Regex>, nbuf: &mut Vec<u8>| -> Option<NameHit> {
-                let w = k as usize >> 6;
-                match want_mask {
-                    1 => score_single(k, 0, &tb0_cache, re, nbuf),
-                    2 => score_single(k, 1, &tb1_cache, re, nbuf),
-                    _ => score_pair(k, tb0_cache[w], tb1_cache[w], re, nbuf).filter(|h| h.bits == 1 || h.bits == 2),
-                }
-            };
-            let run_slice = |slice: &[(i32, u32, u32, u32)], total_e: usize, floor: u64| -> Vec<Hit> {
-                if slice.is_empty() || total_e == 0 {
-                    return Vec::new();
-                }
-                let ends: Vec<usize> = slice.iter().scan(0, |n, r| Some(*n + (r.2 - r.1) as usize).inspect(|&e| *n = e)).collect();
-                top_k_with(
-                    total_e,
-                    q.limit,
-                    total_e,
-                    floor,
-                    || (Vec::new(), Vec::new(), HashMap::<u32, Option<NameHit>, crate::index::Fx>::default(), q.name_re.clone(), q.path_re.clone()),
-                    |(pbuf, nbuf, cache, re, path_re), r, top, shared| {
-                        let mut hit = |k: u32| *cache.entry(k).or_insert_with(|| score_k(k, re.as_ref(), nbuf));
-                        let mut idx_d = ends.partition_point(|&e| e <= r.start);
-                        while let Some(&(ub, ra, rb, d)) = slice.get(idx_d).filter(|_| idx_d == 0 || ends[idx_d - 1] < r.end) {
-                            let from = if idx_d == 0 { 0 } else { ends[idx_d - 1] };
-                            let (a, b) = (ra as usize + r.start.saturating_sub(from), (rb as usize).min(ra as usize + r.end - from));
-                            idx_d += 1;
-                            top.sync(shared);
-                            if entry_key(ub, 0, true) <= top.floor {
-                                break;
-                            }
-                            if entry_key(ub, a as u32, true) <= top.floor {
-                                continue;
-                            }
-                            let m = memo[d as usize];
-                            for i in a..b {
-                                let k = en.get(i);
-                                let (w, bit) = (k as usize >> 6, k & 63);
-                                if (both_bits[w] >> bit) & 1 != 0 {
-                                    continue;
-                                }
-                                let fits = match cache_b {
-                                    Some(cb) => ((cache_a[w].0 | cb[w].0) >> bit) & 1 != 0,
-                                    None => (cache_a[w].0 >> bit) & 1 != 0,
-                                };
-                                if !fits {
-                                    continue;
-                                }
-                                let Some(nh) = hit(k) else { continue };
-                                if let Some(key) = scan.score(i, d, nh, m, top.floor, pbuf, path_re.as_ref()) {
-                                    top.push_shared(key, shared);
-                                }
-                            }
-                        }
-                    },
-                )
-            };
-            let (mut warm_n, mut warm_e) = (0usize, 0usize);
-            while warm_n < dirs.len() && warm_e < INLINE_VISITS {
-                warm_e += (dirs[warm_n].2 - dirs[warm_n].1) as usize;
-                warm_n += 1;
-            }
-            let more = run_slice(&dirs[..warm_n], warm_e, floor);
-            floor = merge_hits(hits, more);
-            if warm_n < dirs.len() {
-                let tail = &dirs[warm_n..];
-                let keep = tail.partition_point(|&(ub, _, _, _)| entry_key(ub, 0, true) > floor);
-                let tail = &tail[..keep];
-                let tail_e: usize = tail.iter().map(|r| (r.2 - r.1) as usize).sum();
-                let more = run_slice(tail, tail_e, floor);
-                floor = merge_hits(hits, more);
-            }
-            floor
-        };
-        let flip_names = |tb_cache: &[(u64, u64, u64)], want_tok: usize, want_dir_bits: u32, max_dir_add: i32, floor: u64| -> Vec<Hit> {
-            let cands_parts = par_each(idx.words.div_ceil(CHUNK_WORDS), || (q.name_re.clone(), Vec::new()), |(re, nbuf), c| {
-                let mut out: Vec<(i32, u32, NameHit)> = Vec::new();
-                for w in c * CHUNK_WORDS..((c + 1) * CHUNK_WORDS).min(idx.words) {
-                    let mut m = tb_cache[w].0 & !both_bits[w];
-                    while m != 0 {
-                        let i = m.trailing_zeros();
-                        m &= m - 1;
-                        let k = (w * 64) as u32 + i;
-                        if let Some(nh) = score_single(k, want_tok, tb_cache, re.as_ref(), nbuf) {
-                            let tw = scan.max_rec + if nh.flags & NF_APP != 0 { 25 } else { 0 } - if nh.flags & NF_DOT != 0 { 8 } else { 0 };
-                            let bound = nh.score as i32 + name_prior[k as usize] as i32 + max_dir_add + tw + p_lift;
-                            if entry_key(bound, 0, true) > floor {
-                                out.push((bound, k, nh));
-                            }
-                        }
-                    }
-                }
-                out
-            });
-            let mut cands: Vec<(i32, u32, NameHit)> = cands_parts.into_iter().flatten().collect();
-            let visits: usize = cands.iter().map(|&(_, k, _)| idx.ents(k).len()).sum();
-            cands.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-            top_k_with(
-                cands.len(),
-                q.limit,
-                visits,
-                floor,
-                || (Vec::new(), q.path_re.clone()),
-                |(pbuf, path_re), r, top, shared| {
-                    for &(bound, id, nh) in &cands[r] {
-                        top.sync(shared);
-                        if entry_key(bound, 0, true) <= top.floor {
-                            break;
-                        }
-                        let tw = scan.max_rec + if nh.flags & NF_APP != 0 { 25 } else { 0 } - if nh.flags & NF_DOT != 0 { 8 } else { 0 };
-                        for e in idx.ents(id) {
-                            let i = e as usize;
-                            if i < lo || i >= hi {
-                                continue;
-                            }
-                            let p = idx.parent(i);
-                            if entry_key(nh.score as i32 + max_dir_add + p_lift + dir_prior[p as usize] as i32 + tw, e, true) <= top.floor {
-                                break;
-                            }
-                            let m = memo[p as usize];
-                            if m.bits == u32::MAX || (m.bits & 3) != want_dir_bits {
-                                continue;
-                            }
-                            if let Some(key) = scan.score(i, p, nh, m, top.floor, pbuf, path_re.as_ref()) {
-                                top.push_shared(key, shared);
-                            }
-                        }
-                    }
-                },
-            )
-        };
-        if e3 > 0 {
-            fkey = scan_dir_blocks(&mut dirs3, &tb0_cache, Some(&tb1_cache), 3, &mut hits, fkey);
-        }
-        if e1 > 0 {
-            let fits1: usize = tb1_cache.iter().map(|x| x.0.count_ones() as usize).sum();
-            if e1 > 20_000 && fits1 * 8 < e1 {
-                let more = flip_names(&tb1_cache, 1, 1, max_dir0, fkey);
-                fkey = merge_hits(&mut hits, more);
-            } else {
-                fkey = scan_dir_blocks(&mut dirs1, &tb1_cache, None, 2, &mut hits, fkey);
-            }
-        }
-        if e2 > 0 {
-            let fits0: usize = tb0_cache.iter().map(|x| x.0.count_ones() as usize).sum();
-            if e2 > 20_000 && fits0 * 8 < e2 {
-                let more = flip_names(&tb0_cache, 0, 2, max_dir1, fkey);
-                let _ = merge_hits(&mut hits, more);
-            } else {
-                let _ = scan_dir_blocks(&mut dirs2, &tb0_cache, None, 1, &mut hits, fkey);
-            }
-        }
-        {
-            let mut pool = MEMO_POOL.lock().unwrap();
-            if pool.is_empty() {
-                pool.push(memo);
-            }
-        }
-        Some(hits)
-    }
-
+    /// Several tokens: a hit has each in its own name or in a folder above
+    /// it, so the names the rarest token matches and the subtrees of folders
+    /// so named hold every hit. When those are few, they are all that gets
+    /// looked at: their names and folders are scored as they come up, not
+    /// all two million names up front. None if they are many.
     fn driven(&self, q: &Query, pos: &[&Token], neg: &[&Token], lo: usize, hi: usize, ranges: Option<&[(u32, u32)]>) -> Option<Vec<Hit>> {
         let idx = &self.live.base;
         // In a small scope, only its names count (see `scope_names`).
@@ -3596,7 +3209,8 @@ impl Searcher<'_> {
         // name bitmaps (every 64th word of them, or a scope's all): letters
         // that go together fool it ("bubble" fits 2.6k names, not 58k).
         let u = idx.u as f64;
-        let guess: Vec<f64> = pos.iter().map(|t| (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * idx.class_count(c) as f64 / u)).collect();
+        let guess: Vec<f64> =
+            pos.iter().map(|t| (0..CLASSES).filter(|&c| t.mask & (1 << c) != 0).fold(u, |e, c| e * idx.class_count(c) as f64 / u)).collect();
         let fits = |t: &Token| {
             let tb = TokenBits::new(idx, t);
             let words = (0..idx.words).step_by(if scope.is_some() { 1 } else { 64 }).filter(|&w| within(w) != 0);
@@ -3620,6 +3234,8 @@ impl Searcher<'_> {
         None
     }
 
+    /// `driven` from token `t`'s names (those `within` holds, if given);
+    /// Err(true) if it gave up within the first sixteenth of the names.
     #[allow(clippy::too_many_arguments)]
     fn drive(
         &self,
@@ -3642,78 +3258,71 @@ impl Searcher<'_> {
         let (seen, quit, early) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
         let over = || quit.load(Relaxed);
         let spaced = |w: usize, i: u32| (space[0][w] | space[1][w]) >> i & 1 != 0;
-        let found = par_each(
-            chunks,
-            Vec::new,
-            |nbuf, c| {
-                let (mut ents, mut trees) = (Vec::new(), Vec::new());
-                let mut w = c * CHUNK_WORDS;
-                let end = ((c + 1) * CHUNK_WORDS).min(idx.words);
-                while w < end {
-                    if over() {
-                        break;
-                    }
-                    let pair = w + 1 < end;
-                    let only0 = within.map_or(!0, |s| s.bits[w]);
-                    let only1 = if pair { within.map_or(!0, |s| s.bits[w + 1]) } else { 0 };
-                    if only0 == 0 && only1 == 0 {
-                        w += 1 + pair as usize;
-                        continue;
-                    }
-                    let xs = if pair && only0 != 0 && only1 != 0 {
-                        tb.words::<2>(w)
-                    } else {
-                        [
-                            if only0 != 0 { tb.word(w) } else { (0, 0, 0) },
-                            if only1 != 0 { tb.word(w + 1) } else { (0, 0, 0) },
-                        ]
-                    };
-                    for (j, &(fits, clean, typo)) in xs.iter().enumerate().take(1 + pair as usize) {
-                        let wj = w + j;
-                        let only = if j == 0 { only0 } else { only1 };
-                        let mut m = fits & only;
-                        while m != 0 {
-                            let i = m.trailing_zeros();
-                            m &= m - 1;
-                            let k = wj * 64 + i as usize;
-                            let may = (clean >> i & 1 != 0, typo >> i & 1 != 0, spaced(wj, i));
-                            let (name, wide) = idx.uname_into(k as u32, nbuf);
-                            if token_score(name, wide, may, pos[t]).is_none() {
-                                continue;
+        let found = par_each(chunks, Vec::new, |nbuf, c| {
+            let (mut ents, mut trees) = (Vec::new(), Vec::new());
+            let mut w = c * CHUNK_WORDS;
+            let end = ((c + 1) * CHUNK_WORDS).min(idx.words);
+            while w < end {
+                if over() {
+                    break;
+                }
+                let pair = w + 1 < end;
+                let only0 = within.map_or(!0, |s| s.bits[w]);
+                let only1 = if pair { within.map_or(!0, |s| s.bits[w + 1]) } else { 0 };
+                if only0 == 0 && only1 == 0 {
+                    w += 1 + pair as usize;
+                    continue;
+                }
+                let xs = if pair && only0 != 0 && only1 != 0 {
+                    tb.words::<2>(w)
+                } else {
+                    [if only0 != 0 { tb.word(w) } else { (0, 0, 0) }, if only1 != 0 { tb.word(w + 1) } else { (0, 0, 0) }]
+                };
+                for (j, &(fits, clean, typo)) in xs.iter().enumerate().take(1 + pair as usize) {
+                    let wj = w + j;
+                    let only = if j == 0 { only0 } else { only1 };
+                    let mut m = fits & only;
+                    while m != 0 {
+                        let i = m.trailing_zeros();
+                        m &= m - 1;
+                        let k = wj * 64 + i as usize;
+                        let may = (clean >> i & 1 != 0, typo >> i & 1 != 0, spaced(wj, i));
+                        let (name, wide) = idx.uname_into(k as u32, nbuf);
+                        if token_score(name, wide, may, pos[t]).is_none() {
+                            continue;
+                        }
+                        let mut n = 0;
+                        for e in idx.ents(k as u32) {
+                            if n > SELECTIVE {
+                                break;
                             }
-                            let mut n = 0;
-                            for e in idx.ents(k as u32) {
-                                if n > SELECTIVE {
-                                    break;
-                                }
-                                if (lo..hi).contains(&(e as usize)) {
-                                    ents.push(e);
-                                    n += 1;
-                                }
-                                if idx.kind(e as usize) & 3 == KIND_DIR
-                                    && let Some(d) = idx.dir_of(e)
-                                {
-                                    let (a, b) = (idx.dir_start(d as usize).max(lo as u32), idx.dir_end(d as usize).min(hi as u32));
-                                    if a < b {
-                                        trees.push((a, b));
-                                        n += (b - a) as usize;
-                                    }
-                                }
+                            if (lo..hi).contains(&(e as usize)) {
+                                ents.push(e);
+                                n += 1;
                             }
-                            if seen.fetch_add(n, Relaxed) + n > SELECTIVE {
-                                quit.store(true, Relaxed);
-                                early.fetch_or(c < chunks / 16, Relaxed);
+                            if idx.kind(e as usize) & 3 == KIND_DIR
+                                && let Some(d) = idx.dir_of(e)
+                            {
+                                let (a, b) = (idx.dir_start(d as usize).max(lo as u32), idx.dir_end(d as usize).min(hi as u32));
+                                if a < b {
+                                    trees.push((a, b));
+                                    n += (b - a) as usize;
+                                }
                             }
                         }
+                        if seen.fetch_add(n, Relaxed) + n > SELECTIVE {
+                            quit.store(true, Relaxed);
+                            early.fetch_or(c < chunks / 16, Relaxed);
+                        }
                     }
-                    w += 1 + pair as usize;
                 }
-                if c >= chunks / 16 && seen.load(Relaxed) * chunks / (c + 1) > 2 * SELECTIVE {
-                    quit.store(true, Relaxed);
-                }
-                (ents, trees)
-            },
-        );
+                w += 1 + pair as usize;
+            }
+            if c >= chunks / 16 && seen.load(Relaxed) * chunks / (c + 1) > 2 * SELECTIVE {
+                quit.store(true, Relaxed);
+            }
+            (ents, trees)
+        });
         let (mut ents, mut trees): (Vec<u32>, Vec<(u32, u32)>) = (Vec::new(), Vec::new());
         for (e, t) in found {
             ents.extend(e);
@@ -4009,7 +3618,8 @@ impl Searcher<'_> {
                             let i = cand.trailing_zeros();
                             cand &= cand - 1;
                             let spaced = (space[0][w] | space[1][w]) >> i & 1 != 0;
-                            if let Some(h) = score_one(w * 64 + i as usize, i, per, j, spaced, re.as_ref(), nbuf, &mut ok, &mut max_own, &mut max_any) {
+                            if let Some(h) = score_one(w * 64 + i as usize, i, per, j, spaced, re.as_ref(), nbuf, &mut ok, &mut max_own, &mut max_any)
+                            {
                                 hits.push(h);
                                 bits[wi] |= 1 << i;
                             }
@@ -4141,6 +3751,7 @@ impl Searcher<'_> {
 pub static FULL_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
+/// One query's entry scoring, shared by the two strategies.
 struct Scan<'a> {
     q: &'a Query,
     live: &'a Live,
@@ -4149,7 +3760,10 @@ struct Scan<'a> {
     need_dirs: bool,
     now: u32,
     max_rec: i32,
+    /// `Query::path_bits`.
     paths: (u32, u32),
+    /// The entries the globs allow (`Searcher::glob_ranges`), if not all,
+    /// and whether some glob needs the path too (`Glob::split`).
     ranges: Option<&'a [(u32, u32)]>,
     slow: bool,
 }
@@ -4162,6 +3776,10 @@ impl<'a> Scan<'a> {
         Scan { q, live, names, npos, need_dirs, now, max_rec, paths: q.path_bits(), ranges, slow }
     }
 
+    /// Score entry `i` (parent dir `p`) whose name scored `nh`, given its
+    /// parent's memo.
+    /// `None` if it fails a filter or cannot beat `floor`.
+    /// `re` is the caller's own copy of `path_re` (see `score_names`).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn score(&self, i: usize, p: u32, nh: NameHit, memo: DirMemo, floor: u64, pbuf: &mut Vec<u8>, re: Option<&regex::bytes::Regex>) -> Option<u64> {
@@ -4195,8 +3813,7 @@ impl<'a> Scan<'a> {
         if !q.kind_ok(k) {
             return None;
         }
-        let kind_tweak = dot_tweak
-            - if k & FLAG_HIDDEN != 0 { 8 } else { 0 }
+        let kind_tweak = dot_tweak - if k & FLAG_HIDDEN != 0 { 8 } else { 0 }
             + if matches!(k & 3, KIND_DIR | KIND_LINK) && nh.flags & NF_APP != 0 { 25 } else { 0 };
         let z_rec = if self.max_rec == 0 { 0 } else { recency(idx.zones()[i / ZONE].max_mtime, self.now) };
         if entry_key(score + kind_tweak + z_rec, i as u32, k & 3 == KIND_FILE) <= floor {
@@ -4284,12 +3901,15 @@ impl<'a> Scan<'a> {
         if best == i32::MIN { i32::MIN } else { best + dp + z_rec }
     }
 
-    fn full(&self, ranges: &[(u32, u32)], memo: Option<&[DirMemo]>, floor: u64) -> Vec<Hit> {
+    /// One sequential pass over every entry in `ranges`.
+    fn full(&self, ranges: &[(u32, u32)], memo: Option<&[DirMemo]>) -> Vec<Hit> {
         let idx = &self.live.base;
         let (ent_name, zones, dir_prior) = (idx.ent_names(), idx.zones(), idx.dir_prior());
         let dense = self.names.dense(idx);
         let q = self.q;
         let filtered = q.kind.is_some() || q.size != (0, u64::MAX) || q.mtime != (0, u32::MAX);
+        // Runs of entries none of which passes the size/mtime/kind filters
+        // are skipped whole.
         let zone_ok = |z: &Zone| {
             crate::index::dec_size(z.max_size) >= q.size.0
                 && z.max_mtime >= q.mtime.0
@@ -4298,13 +3918,14 @@ impl<'a> Scan<'a> {
         };
         let all = if self.need_dirs { (1u32 << self.npos) - 1 } else { 0 };
         let scan = Scan { ranges: None, ..*self };
+        // The ranges back to back; each entry in them is let through here.
         let ends: Vec<usize> = ranges.iter().scan(0, |n, r| Some(*n + (r.1 - r.0) as usize).inspect(|&e| *n = e)).collect();
         let n = ends.last().copied().unwrap_or(0);
         top_k_with(
             n,
             q.limit,
             n,
-            floor,
+            0,
             || (Vec::new(), q.path_re.clone()),
             |(pbuf, re), r, top, shared| {
                 let mut k = ends.partition_point(|&e| e <= r.start);
@@ -4349,6 +3970,8 @@ impl<'a> Scan<'a> {
         )
     }
 
+    /// Visit only the entries carrying a matching name; folder tokens are
+    /// checked by walking each candidate's ancestors (memoized per piece).
     fn selective(&self, lo: usize, hi: usize) -> Vec<Hit> {
         let idx = &self.live.base;
         let (name_prior, dir_prior) = (idx.name_prior(), idx.dir_prior());
@@ -4521,7 +4144,6 @@ pub struct NameCache {
     /// A location prior and the folders above it, whose own entries are
     /// about PRIOR_ENTRIES at most (see `Searcher::spread`).
     priors: std::sync::OnceLock<(i32, Vec<u32>)>,
-    dir_names: std::sync::OnceLock<NameSet>,
 }
 
 impl NameCache {
@@ -4853,6 +4475,7 @@ fn recency(mtime: u32, now: u32) -> i32 {
     }
 }
 
+/// Small per-entry nudges on top of match quality and the location prior.
 #[inline]
 fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
     let mut s = 0;
@@ -4862,6 +4485,7 @@ fn rank_tweaks(flags: u8, kind: u8, mtime: u32, now: u32) -> i32 {
     if kind & FLAG_HIDDEN != 0 {
         s -= 8;
     }
+    // Apps are dirs, or symlinks into the cryptex (/Applications/Safari.app).
     if matches!(kind & 3, KIND_DIR | KIND_LINK) && flags & NF_APP != 0 {
         s += 25;
     }
@@ -4904,19 +4528,6 @@ mod tests {
 
     #[test]
     fn folded_and_fuzzy_masked_match_scalar() {
-        let scalar_fuzzy = |name: &[u8], q: &[u8]| -> Option<i32> {
-            if let Some(s) = prefix_score(name, q, FULL) {
-                return Some(s);
-            }
-            let mut end = 0;
-            let mut from = 0;
-            for &c in q {
-                end = from + find_folded(&name[from..], c)?;
-                from = end + 1;
-            }
-            let next = |k: usize, from: usize, to: usize| Some(from + find_folded(&name[from..=to], q[k])?);
-            fuzzy_from(name, q, FULL, end, next, |k, to| rfind_folded(&name[..to], q[k]))
-        };
         let names: &[&[u8]] = &[
             b"a",
             b"Report_2024.pdf",
@@ -4932,9 +4543,12 @@ mod tests {
             src[..name.len()].copy_from_slice(name);
             let f = Folded::new(&src, name.len());
             for &q in queries {
-                let expected = scalar_fuzzy(name, q);
-                let got = if let Some(s) = prefix_score(name, q, FULL) { Some(s) } else { fuzzy_masked(name, &src, q, FULL) };
-                assert_eq!(got, expected, "name={:?} q={:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(q));
+                #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+                {
+                    let expected = fuzzy_score_scalar(name, q, FULL);
+                    let got = if let Some(s) = prefix_score(name, q, FULL) { Some(s) } else { fuzzy_masked(name, &src, q, FULL) };
+                    assert_eq!(got, expected, "name={:?} q={:?}", String::from_utf8_lossy(name), String::from_utf8_lossy(q));
+                }
                 if let Some(&ch) = q.first() {
                     let mut exp_mask = 0u64;
                     let mut exp_digits = 0u64;
@@ -4951,10 +4565,47 @@ mod tests {
                 }
             }
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(fuzzy_score(b"xA", b"A"), Some(30));
+            assert_eq!(fuzzy_score(b"Report", b"R"), Some(60));
+        }
     }
 
     #[test]
     fn one_edit_deep_and_k2_match_edits() {
+        let ref_deep_typo = |name: &[u8], spaced: bool, q: &[u8], k: u32| -> Option<i32> {
+            if q.len() > 64 {
+                return None;
+            }
+            let n = name.len().min(63);
+            let off = (name.len() > 1 && name[0] == b'.') as usize;
+            let mut buf = [0u8; 64];
+            buf[..n].copy_from_slice(&name[..n]);
+            let f = Folded::new(&buf, n);
+            let starts = (1u64 << off) | if spaced { f.places(b' ') << 1 } else { 0 };
+            let best = |editable: u64| {
+                let mut b = starts;
+                let words = std::iter::from_fn(|| {
+                    let s = b.trailing_zeros() as usize;
+                    b &= b.wrapping_sub(1);
+                    (s < 64).then_some(s)
+                });
+                words.filter_map(|s| Some((edits(&f, q, 1 << s, editable, n, k)?, s))).min_by_key(|&((d, _), s)| (d, s))
+            };
+            let mut found = best(f.valid)?;
+            let digits = f.digits();
+            if digits != 0 {
+                found = best(f.valid & !digits)?;
+            }
+            let ((d, e), s) = found;
+            let mut fixed = [0u8; 64];
+            let fixed = &mut fixed[..e - s];
+            for (x, &b) in fixed.iter_mut().zip(&name[s..]) {
+                *x = fold(b);
+            }
+            Some(fuzzy_score_capped(name, None, fixed, 30)? - TYPO_COST * d as i32)
+        };
         let cases: &[(&[u8], &[u8], Option<usize>)] = &[
             (b"report_2024.pdf", b"reprot", Some(6)),
             (b"report_2024.pdf", b"xeport", Some(6)),
@@ -4976,10 +4627,60 @@ mod tests {
             assert_eq!(got_1, expected_1, "one_edit_deep vs edits mismatch name={name:?} q={q:?}");
             assert_eq!(got_1, exp_end, "unexpected endpoint name={name:?} q={q:?}");
         }
-        assert!(deep_typo_score(b"report24.pdf", None, false, b"repotx24", 2).is_some());
-        assert!(deep_typo_score(b"report_2024.pdf", None, false, b"xxport", 2).is_some());
-        assert!(deep_typo_score(b"totally_unrelated.rs", None, false, b"repotx24", 2).is_none());
-        assert!(deep_typo_score(b"my report24.pdf", None, true, b"repotx24", 2).is_some());
+        // Randomized parity check over 1,500 generated names/queries (k=1 and k=2, spaced and unspaced).
+        let alpha = b"abcde12._ ABC";
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..1_500 {
+            let nlen = 3 + (next() as usize % 24);
+            let mut name = Vec::with_capacity(nlen);
+            if next() % 5 == 0 {
+                name.push(b'.');
+            }
+            while name.len() < nlen {
+                name.push(alpha[next() as usize % alpha.len()]);
+            }
+            let spaced = name.contains(&b' ');
+            // Build a query either from a perturbed word in `name` or random bytes.
+            let mut q = if next() % 4 != 0 {
+                let off = (name.len() > 1 && name[0] == b'.') as usize;
+                let mut v: Vec<u8> = name[off..name.len().min(off + 3 + (next() as usize % 8))].iter().map(|&b| fold(b)).collect();
+                for _ in 0..(next() % 3) {
+                    if v.len() >= 2 {
+                        let p = next() as usize % v.len();
+                        match next() % 4 {
+                            0 => v[p] = fold(alpha[next() as usize % alpha.len()]),
+                            1 if v.len() > 2 => {
+                                v.remove(p);
+                            }
+                            2 => v.insert(p, fold(alpha[next() as usize % alpha.len()])),
+                            _ if p + 1 < v.len() => v.swap(p, p + 1),
+                            _ => {}
+                        }
+                    }
+                }
+                v
+            } else {
+                (0..3 + (next() as usize % 6)).map(|_| fold(alpha[next() as usize % alpha.len()])).collect()
+            };
+            if q.is_empty() {
+                q.push(b'a');
+            }
+            for k in [1u32, 2] {
+                assert_eq!(
+                    deep_typo_score(&name, None, spaced, &q, k),
+                    ref_deep_typo(&name, spaced, &q, k),
+                    "deep_typo_score mismatch k={k} name={:?} q={:?}",
+                    String::from_utf8_lossy(&name),
+                    String::from_utf8_lossy(&q)
+                );
+            }
+        }
     }
 
     #[test]
@@ -5118,6 +4819,80 @@ mod tests {
                     .collect();
                 let got_pairs: Vec<(u32, i32)> = got.into_iter().map(|h| (h.idx, h.score)).collect();
                 assert_eq!(got_pairs, exp_pairs, "mismatch for query {qs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn large_index_ranked_and_full_match_unpruned() {
+        let mut ls = Vec::new();
+        let push = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size: 64, mtime, child });
+        };
+        let now = now_secs();
+        let mut rn = Vec::new();
+        let mut re = Vec::new();
+        push(&mut rn, &mut re, b"home", KIND_DIR, now - 10, 1);
+        push(&mut rn, &mut re, b"node_modules", KIND_DIR, now - 10_000, 2);
+        ls.push(Listing { id: 0, names: rn, ents: re });
+
+        // 24,000+ unique names across /home and /node_modules: exceeds RANKED_MIN (20,000)
+        // and INLINE_VISITS (4,096) so ranked(), Scan::full() + block_upper(), and
+        // multi-piece top_k_with() all execute.
+        for (dir_id, base_age) in [(1u32, 100u32), (2, 10_000_000)] {
+            let mut names = Vec::new();
+            let mut ents = Vec::new();
+            push(&mut names, &mut ents, b"xeport.very_long_extension_over_twenty_bytes", KIND_FILE, now - 5, NONE);
+            for i in 0..12_000u32 {
+                let nm = if i % 2 == 0 { format!("report_2024_{dir_id}_{i:05}.pdf") } else { format!("render_item_{dir_id}_{i:05}.rs") };
+                push(&mut names, &mut ents, nm.as_bytes(), KIND_FILE, now.saturating_sub(base_age + i * 10), NONE);
+            }
+            ls.push(Listing { id: dir_id, names, ents });
+        }
+        let live = Live::new(Index::build(ls, 0, now, b"/home"));
+        let searcher = Searcher { live: &live };
+
+        // Confirm `re` actually qualifies for `ranked()` on this index.
+        let q_re = Query::parse("limit:20 re", "/home").unwrap();
+        assert!(searcher.rankable(&q_re, 1, live.base.n).is_some());
+
+        for qs in ["limit:20 re", "limit:20 report", "limit:20 reprot", "limit:20 report 2024", "limit:20 ext:rs render"] {
+            let base_q = Query::parse(qs, "/home").unwrap();
+            for q in [base_q.clone(), base_q.deepen()] {
+                let got = searcher.search_once(&q);
+                let pos: Vec<&Token> = q.tokens.iter().filter(|t| !t.negate).collect();
+                let neg: Vec<&Token> = q.tokens.iter().filter(|t| t.negate).collect();
+                let scored = searcher.names(&q, &pos, &neg, 1, live.base.n);
+                let need_dirs = pos.len() > 1 || !neg.is_empty();
+                let memo = need_dirs.then(|| searcher.dir_tokens(&scored.names));
+                let scan = Scan::new(&q, &live, &scored.names, pos.len(), need_dirs, None);
+
+                // Exercise Scan::full (block_upper + multi-piece top_k_with) directly.
+                let mut full_hits = scan.full(&[(1, live.base.n as u32)], memo.as_deref());
+                full_hits.sort_by_cached_key(|h| std::cmp::Reverse(searcher.sort_key(h)));
+                full_hits.truncate(q.limit);
+
+                // Reference: unpruned entry-by-entry Scan::score with floor=0.
+                let mut pbuf = Vec::new();
+                let mut expected = Vec::new();
+                for i in 1..live.base.n {
+                    let Some(nh) = scored.names.get(live.base.ent_name(i)) else { continue };
+                    let p = live.base.parent(i);
+                    let dm = memo.as_ref().map_or(DirMemo::default(), |m| m[p as usize]);
+                    if let Some(k) = scan.score(i, p, nh, dm, 0, &mut pbuf, q.path_re.as_ref()) {
+                        expected.push(k);
+                    }
+                }
+                expected.sort_unstable_by(|a, b| b.cmp(a));
+                expected.truncate(q.limit);
+                let exp_pairs: Vec<(u32, i32)> =
+                    expected.into_iter().map(|k| ((!(k as u32)) & !(1 << 31), ((k >> 32) as i64 + i32::MIN as i64) as i32)).collect();
+                let got_pairs: Vec<(u32, i32)> = got.into_iter().map(|h| (h.idx, h.score)).collect();
+                let full_pairs: Vec<(u32, i32)> = full_hits.into_iter().map(|h| (h.idx, h.score)).collect();
+                assert_eq!(got_pairs, exp_pairs, "search_once mismatch for {qs:?}");
+                assert_eq!(full_pairs, exp_pairs, "Scan::full mismatch for {qs:?}");
             }
         }
     }

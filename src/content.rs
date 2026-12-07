@@ -4029,6 +4029,9 @@ fn find_folded_sse2(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)
     (i..=last).find(|&c| at(c))
 }
 
+/// The first place at or after `from` where `hay` holds `needle` (lower
+/// case) in either case; `pair` are two positions of rare bytes in it, the
+/// ones checked first.
 fn find_folded(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> Option<usize> {
     #[cfg(target_arch = "x86_64")]
     {
