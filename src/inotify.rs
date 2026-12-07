@@ -85,13 +85,16 @@ fn log(msg: impl AsRef<str>) {
 
 /// A running stream; dropping it stops it.
 pub struct Stream {
-    stop: Arc<OwnedFd>,
+    /// Written to stop the reading thread, if one runs.
+    stop: Option<Arc<OwnedFd>>,
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
-        let one = 1u64;
-        unsafe { libc::write(self.stop.as_raw_fd(), (&raw const one).cast(), 8) };
+        if let Some(stop) = &self.stop {
+            let one = 1u64;
+            unsafe { libc::write(stop.as_raw_fd(), (&raw const one).cast(), 8) };
+        }
     }
 }
 
@@ -101,17 +104,14 @@ impl Drop for Stream {
 pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> Stream {
     // Anything but the id `current_id` just handed out asks for history.
     let replay = since == 0 || since != FRESH.load(Ordering::SeqCst);
-    let stop = Arc::new(unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_CLOEXEC)) });
-    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    let own = |fd: i32| (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) });
+    let fds = (own(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) }), own(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) }));
     let mut first = Vec::new();
-    if fd < 0 {
-        let e = format!("inotify: {}; changes show only after a restart", std::io::Error::last_os_error());
-        log(&e);
-        *ERROR.lock().unwrap() = Some(e);
-    } else {
+    let mut running = None;
+    if let (Some(fd), Some(stop)) = fds {
         let roots = ROOTS.get().cloned().unwrap_or_default();
         let mut w = Watches {
-            fd: unsafe { OwnedFd::from_raw_fd(fd) },
+            fd,
             dirs: HashMap::new(),
             wds: BTreeMap::new(),
             churn: LazyDirs::build(roots.first().map_or(b"/".as_slice(), Vec::as_slice), false),
@@ -124,15 +124,21 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8]) -> St
         if !roots.is_empty() {
             log(format!("watching {} folders in {:.2?}", w.dirs.len(), t.elapsed()));
         }
-        let (tx, stop) = (tx.clone(), stop.clone());
+        let stop = Arc::new(stop);
+        running = Some(stop.clone());
+        let tx = tx.clone();
         std::thread::Builder::new().name("fsearch-inotify".into()).spawn(move || w.run(&stop, &tx, stream)).expect("spawn");
+    } else {
+        let e = format!("inotify: {}; changes show only after a restart", std::io::Error::last_os_error());
+        log(&e);
+        *ERROR.lock().unwrap() = Some(e);
     }
     if replay {
         first.push(Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
     }
     first.push(Event { path: b"/".to_vec(), flags: HISTORY_DONE, id: next_id(), stream });
     let _ = tx.send(first);
-    Stream { stop }
+    Stream { stop: running }
 }
 
 struct Watches {
