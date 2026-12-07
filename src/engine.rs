@@ -28,7 +28,16 @@ const COMPACT_PENDING: usize = 50_000;
 const COMPACT_HARD: usize = 350_000;
 const COMPACT_QUIET: Duration = Duration::from_secs(30);
 const COMPACT_EVERY: Duration = Duration::from_secs(12 * 3600);
-const SCAN_THREADS: usize = 8;
+fn scan_threads() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::available_parallelism().map(|n| n.get().clamp(8, 24)).unwrap_or(8)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        8
+    }
+}
 const CONTENT_QUIET: Duration = Duration::from_secs(2);
 const CONTENT_MAX_WAIT: Duration = Duration::from_secs(300);
 /// How often a follower checks whether it can take over or reload.
@@ -983,7 +992,7 @@ fn build_batches(shared: &Shared, pool: &rayon::ThreadPool, todo: &content::Docs
 fn full_build(shared: &Shared, event_id: u64) -> Index {
     let t = Instant::now();
     let started = crate::query::now_secs();
-    let ls = walk::scan_disk(SCAN_THREADS);
+    let ls = walk::scan_disk(scan_threads());
     let idx = Index::build(ls, event_id, started, shared.home.as_bytes());
     let path = shared.dir.join("index.bin");
     let saved = idx.save(&path);
