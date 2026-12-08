@@ -14,9 +14,10 @@ use std::ffi::{CStr, CString};
 
 thread_local! {
     static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+    static ENTS: RefCell<Vec<(usize, usize, u8)>> = const { RefCell::new(Vec::new()) };
 }
 
-const MASK: u32 = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_SIZE | libc::STATX_MTIME | libc::STATX_MNT_ID;
+const MASK: u32 = libc::STATX_TYPE | libc::STATX_SIZE | libc::STATX_MTIME | libc::STATX_MNT_ID;
 
 /// Filesystems that store files on a local disk (tmpfs: /tmp's).
 #[rustfmt::skip]
@@ -28,6 +29,7 @@ const LOCAL: &[&str] = &[
 /// Where other volumes are mounted, and the virtual filesystems' homes.
 const ELSEWHERE: &[&[u8]] = &[b"/mnt", b"/media", b"/run", b"/proc", b"/sys", b"/dev"];
 
+#[inline]
 fn stat_at(dir: i32, name: &CStr, flags: i32) -> Option<libc::statx> {
     let mut s: libc::statx = unsafe { std::mem::zeroed() };
     let flags = flags | libc::AT_SYMLINK_NOFOLLOW | libc::AT_NO_AUTOMOUNT | libc::AT_STATX_DONT_SYNC;
@@ -116,42 +118,65 @@ fn entries(batch: &[u8]) -> impl Iterator<Item = (&CStr, u8)> {
 pub(super) fn list_fd(fd: i32, l: &mut Listing) {
     let Some(here) = stat_at(fd, c"", libc::AT_EMPTY_PATH) else { return };
     batches(fd, |batch| {
-        // Size the listing exactly, as on macOS: growth slack adds up over
-        // millions of entries.
-        let (n, bytes) = entries(batch).fold((0, 0), |(n, b), (name, _)| (n + 1, b + name.count_bytes()));
-        l.ents.reserve_exact(n);
-        l.names.reserve_exact(bytes);
-        for (name, d_type) in entries(batch) {
-            let (kind, size, mtime) = match stat_at(fd, name, 0) {
-                Some(s) => {
-                    let kind = match s.stx_mode as u32 & libc::S_IFMT {
-                        libc::S_IFREG => KIND_FILE,
-                        libc::S_IFDIR if crosses(&here, &s) => KIND_DIR,
-                        libc::S_IFDIR => KIND_DIR | FLAG_MOUNT,
-                        libc::S_IFLNK => KIND_LINK,
-                        _ => KIND_OTHER,
-                    };
-                    let size = if kind & 3 == KIND_DIR { 0 } else { s.stx_size };
-                    (kind, size, s.stx_mtime.tv_sec.clamp(0, u32::MAX as i64) as u32)
+        ENTS.with_borrow_mut(|ents| {
+            ents.clear();
+            let mut p = 0;
+            let mut bytes = 0usize;
+            while p + 19 <= batch.len() {
+                let len = u16::from_ne_bytes([batch[p + 16], batch[p + 17]]) as usize;
+                let rec_end = p.saturating_add(len);
+                if len < 19 || rec_end > batch.len() {
+                    break;
                 }
-                // Gone since the folder was read.
-                None if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) => continue,
-                // Not ours to stat (a folder we may read but not search): the name, at least.
-                None => (
-                    match d_type {
-                        libc::DT_REG => KIND_FILE,
-                        libc::DT_DIR => KIND_DIR,
-                        libc::DT_LNK => KIND_LINK,
-                        _ => KIND_OTHER,
-                    },
-                    0,
-                    0,
-                ),
-            };
-            let name = name.to_bytes();
-            l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child: NONE });
-            l.names.extend_from_slice(name);
-        }
+                let d_type = batch[p + 18];
+                let name_start = p + 19;
+                p = rec_end;
+                let Some(nlen) = memchr::memchr(0, &batch[name_start..rec_end]) else { continue };
+                let nb = &batch[name_start..name_start + nlen];
+                if nb == b"." || nb == b".." {
+                    continue;
+                }
+                ents.push((name_start, nlen, d_type));
+                bytes += nlen;
+            }
+            // Size the listing exactly, as on macOS: growth slack adds up over
+            // millions of entries.
+            l.ents.reserve_exact(ents.len());
+            l.names.reserve_exact(bytes);
+            for &(name_start, nlen, d_type) in ents.iter() {
+                // Safety: memchr(0) found the NUL terminator at name_start + nlen.
+                let cname = unsafe { CStr::from_bytes_with_nul_unchecked(&batch[name_start..=name_start + nlen]) };
+                let (kind, size, mtime) = match stat_at(fd, cname, 0) {
+                    Some(s) => {
+                        let kind = match s.stx_mode as u32 & libc::S_IFMT {
+                            libc::S_IFREG => KIND_FILE,
+                            libc::S_IFDIR if crosses(&here, &s) => KIND_DIR,
+                            libc::S_IFDIR => KIND_DIR | FLAG_MOUNT,
+                            libc::S_IFLNK => KIND_LINK,
+                            _ => KIND_OTHER,
+                        };
+                        let size = if kind & 3 == KIND_DIR { 0 } else { s.stx_size };
+                        (kind, size, s.stx_mtime.tv_sec.clamp(0, u32::MAX as i64) as u32)
+                    }
+                    // Gone since the folder was read.
+                    None if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) => continue,
+                    // Not ours to stat (a folder we may read but not search): the name, at least.
+                    None => (
+                        match d_type {
+                            libc::DT_REG => KIND_FILE,
+                            libc::DT_DIR => KIND_DIR,
+                            libc::DT_LNK => KIND_LINK,
+                            _ => KIND_OTHER,
+                        },
+                        0,
+                        0,
+                    ),
+                };
+                let name = &batch[name_start..name_start + nlen];
+                l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: nlen as u16, kind, size, mtime, child: NONE });
+                l.names.extend_from_slice(name);
+            }
+        });
     });
 }
 
@@ -241,5 +266,43 @@ mod tests {
     #[test]
     fn virtual_mounts_are_flagged() {
         assert!(is_mount(b"/proc") && !is_mount(b"/usr") && !is_mount(b"/"));
+    }
+
+    #[test]
+    fn scan_leaf_single_and_multi_child_dirs() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join(format!("fsearch-walk-tree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("chain/only/leaf")).unwrap();
+        std::fs::create_dir_all(root.join("branch/a")).unwrap();
+        std::fs::create_dir_all(root.join("branch/b")).unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        std::fs::write(root.join("chain/only/leaf/f.txt"), b"ok").unwrap();
+        std::fs::write(root.join("branch/a/a.txt"), b"1").unwrap();
+        std::fs::write(root.join("branch/b/b.txt"), b"2").unwrap();
+        let ls = crate::walk::scan(root.as_os_str().as_encoded_bytes(), 4);
+        let _ = std::fs::remove_dir_all(&root);
+        let idx = crate::index::Index::build(ls, 0, 0, b"/");
+        let mut paths = Vec::new();
+        let mut buf = Vec::new();
+        for i in 1..idx.n {
+            idx.path(i, &mut buf);
+            paths.push(String::from_utf8_lossy(&buf).into_owned());
+        }
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "/branch",
+                "/branch/a",
+                "/branch/a/a.txt",
+                "/branch/b",
+                "/branch/b/b.txt",
+                "/chain",
+                "/chain/only",
+                "/chain/only/leaf",
+                "/chain/only/leaf/f.txt",
+                "/empty",
+            ]
+        );
     }
 }

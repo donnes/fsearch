@@ -385,23 +385,50 @@ impl Drop for Fd {
 // open), getattrlistbulk ~14us; past ~8 threads the kernel side stops scaling.
 // 18% of directories are empty: those the parent's listing already says
 // so (rechecked with one lookup) are never opened.
-fn finish_dir<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, id: u32, ctx: &'s Ctx) {
-    let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
-    if fd < 0 {
-        push(l, ctx);
-        return;
+fn finish_dir<'s>(s: &Scope<'s>, mut fd: i32, mut path: Option<Vec<u8>>, mut id: u32, ctx: &'s Ctx) {
+    loop {
+        let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
+        if fd < 0 {
+            push(l, ctx);
+            return;
+        }
+        if ctx.disk {
+            yield_to_searches();
+        }
+        list_fd(fd, &mut l);
+        learn_cachedir(path.as_deref(), &l);
+        match descend_step(s, fd, path, l, ctx) {
+            Some((next_fd, next_path, next_id)) => {
+                fd = next_fd;
+                path = next_path;
+                id = next_id;
+            }
+            None => return,
+        }
     }
-    if ctx.disk {
-        yield_to_searches();
-    }
-    list_fd(fd, &mut l);
-    learn_cachedir(path.as_deref(), &l);
-    descend(s, fd, path, l, ctx);
 }
 
 /// Push `l`, the listing of `fd`, and scan its folders.
-fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ctx: &'s Ctx) {
-    let me = std::sync::Arc::new(Fd(fd));
+fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, l: Listing, ctx: &'s Ctx) {
+    if let Some((next_fd, next_path, next_id)) = descend_step(s, fd, path, l, ctx) {
+        finish_dir(s, next_fd, next_path, next_id, ctx);
+    }
+}
+
+fn open_child(parent_fd: i32, name: &CString, path: Option<&Vec<u8>>) -> i32 {
+    let cfd = unsafe { libc::openat(parent_fd, name.as_ptr(), OPEN_DIR) };
+    if cfd < 0
+        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        && let Some(p) = path
+    {
+        DENIED.lock().unwrap().push(p.clone());
+    }
+    cfd
+}
+
+/// Push `l`, spawn all but one child directory, and return the last child to
+/// process inline (avoiding `Arc` and task spawn for leaf and single-child dirs).
+fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ctx: &'s Ctx) -> Option<(i32, Option<Vec<u8>>, u32)> {
     let mut kids = Vec::new();
     let mut empty = Vec::new();
     for e in l.ents.iter_mut() {
@@ -427,20 +454,27 @@ fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ct
     for id in empty {
         push(Listing { id, names: Vec::new(), ents: Vec::new() }, ctx);
     }
+    let Some((last_name, last_cid, last_path)) = kids.pop() else {
+        unsafe { libc::close(fd) };
+        return None;
+    };
+    if kids.is_empty() {
+        let cfd = open_child(fd, &last_name, last_path.as_ref());
+        unsafe { libc::close(fd) };
+        return Some((cfd, last_path, last_cid));
+    }
+    let me = std::sync::Arc::new(Fd(fd));
     for (name, cid, child_path) in kids {
         let parent = me.clone();
         s.spawn(move |s| {
-            let fd = unsafe { libc::openat(parent.0, name.as_ptr(), OPEN_DIR) };
+            let cfd = open_child(parent.0, &name, child_path.as_ref());
             drop(parent);
-            if fd < 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-                && let Some(p) = &child_path
-            {
-                DENIED.lock().unwrap().push(p.clone());
-            }
-            finish_dir(s, fd, child_path, cid, ctx);
+            finish_dir(s, cfd, child_path, cid, ctx);
         });
     }
+    let cfd = open_child(me.0, &last_name, last_path.as_ref());
+    drop(me);
+    Some((cfd, last_path, last_cid))
 }
 
 fn push(l: Listing, ctx: &Ctx) {

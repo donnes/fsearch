@@ -89,8 +89,11 @@ pub struct Index {
     pub synced_at: u32,
     off: [usize; NSEC],
     plan: std::sync::OnceLock<MemoPlan>,
+    class_counts: [std::sync::atomic::AtomicU32; CLASSES],
+    double_counts: [std::sync::atomic::AtomicU32; CLASSES],
     counts: std::sync::OnceLock<[[u32; CLASSES]; 2]>,
     top_prior: std::sync::OnceLock<i8>,
+    max_mtime: std::sync::OnceLock<u32>,
     by_key: std::sync::OnceLock<ByKey>,
 }
 
@@ -191,6 +194,9 @@ fn put_nibbles(out: &mut Vec<u8>, d: &[u8]) {
 /// Append name `s` packed, if it has a hash-like run (hex digits of one
 /// case, HEX_RUN or more; a UUID) and packing makes it shorter.
 fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
+    if s.len() < HEX_RUN {
+        return false;
+    }
     let start = out.len();
     out.push(PACKED);
     let (mut i, mut lit, mut any) = (0, 0, false);
@@ -229,34 +235,87 @@ fn pack_name(s: &[u8], out: &mut Vec<u8>) -> bool {
     true
 }
 
-/// A packed name's text (see `PACKED`), zeros after it to 64 bytes.
-fn unpack(p: &[u8]) -> Name<'static> {
-    let mut v = Vec::with_capacity(2 * p.len() + 64);
+const HEX_LOWER: [[u8; 2]; 256] = {
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [LOWER[i >> 4], LOWER[i & 15]];
+        i += 1;
+    }
+    t
+};
+const HEX_UPPER: [[u8; 2]; 256] = {
+    let mut t = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        t[i] = [UPPER[i >> 4], UPPER[i & 15]];
+        i += 1;
+    }
+    t
+};
+
+fn unpack_into(p: &[u8], v: &mut Vec<u8>) -> usize {
+    v.clear();
     let mut i = 0;
     while i < p.len() {
         let h = p[i] as usize;
         i += 1;
-        let (k, digits, uuid) = match h {
+        let (k, table, uuid) = match h {
             0..=0x7F => {
                 v.extend_from_slice(&p[i..i + h]);
                 i += h;
                 continue;
             }
-            0x80..=0xBF => (h - 0x7F, LOWER, false),
-            0xC0..=0xFD => (h - 0xBF, UPPER, false),
-            _ => (32, if h == 0xFE { LOWER } else { UPPER }, true),
+            0x80..=0xBF => (h - 0x7F, &HEX_LOWER, false),
+            0xC0..=0xFD => (h - 0xBF, &HEX_UPPER, false),
+            _ => (32, if h == 0xFE { &HEX_LOWER } else { &HEX_UPPER }, true),
         };
-        for j in 0..k {
-            if uuid && matches!(j, 8 | 12 | 16 | 20) {
-                v.push(b'-');
+        if uuid {
+            let b = &p[i..i + 16];
+            let mut out = [0u8; 36];
+            let mut dst = 0;
+            for j in 0..16 {
+                if matches!(j, 4 | 6 | 8 | 10) {
+                    out[dst] = b'-';
+                    dst += 1;
+                }
+                let pair = table[b[j] as usize];
+                out[dst] = pair[0];
+                out[dst + 1] = pair[1];
+                dst += 2;
             }
-            let b = p[i + j / 2];
-            v.push(digits[(if j % 2 == 0 { b >> 4 } else { b & 15 }) as usize]);
+            v.extend_from_slice(&out);
+            i += 16;
+            continue;
         }
+        let pairs = k / 2;
+        v.reserve(k);
+        let dst = v.spare_capacity_mut();
+        for (j, &b) in p[i..i + pairs].iter().enumerate() {
+            let pair = table[b as usize];
+            dst[j * 2].write(pair[0]);
+            dst[j * 2 + 1].write(pair[1]);
+        }
+        let mut written = pairs * 2;
+        if k & 1 != 0 {
+            dst[written].write(table[p[i + pairs] as usize][0]);
+            written += 1;
+        }
+        // Safety: we reserved at least `k == written` bytes and initialized `dst[..written]`.
+        unsafe { v.set_len(v.len() + written) };
         i += k.div_ceil(2);
     }
     let n = v.len();
-    v.resize(n.max(64), 0);
+    if n < 64 {
+        v.resize(64, 0);
+    }
+    n
+}
+
+/// A packed name's text (see `PACKED`), zeros after it to 64 bytes.
+fn unpack(p: &[u8]) -> Name<'static> {
+    let mut v = Vec::with_capacity(2 * p.len() + 64);
+    let n = unpack_into(p, &mut v);
     Name::Unpacked(v, n)
 }
 
@@ -451,27 +510,92 @@ impl Index {
 
     /// How many names have each char class: a query checks rare ones first.
     pub fn class_counts(&self) -> &[u32; CLASSES] {
-        &self.counts()[0]
+        &self.all_counts()[0]
     }
 
     /// How many names have each char class at least twice.
     pub fn double_counts(&self) -> &[u32; CLASSES] {
-        &self.counts()[1]
+        &self.all_counts()[1]
     }
 
-    fn counts(&self) -> &[[u32; CLASSES]; 2] {
-        self.counts.get_or_init(|| {
-            let count = |b: &[u64]| b.iter().map(|x| x.count_ones()).sum();
-            [
-                std::array::from_fn(|c| self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()),
-                std::array::from_fn(|c| count(self.bitmap(BM_DOUBLE + c))),
-            ]
-        })
+    fn all_counts(&self) -> &[[u32; CLASSES]; 2] {
+        self.counts.get_or_init(|| [std::array::from_fn(|c| self.class_count(c)), std::array::from_fn(|c| self.double_count(c))])
+    }
+
+    #[inline]
+    pub(crate) fn class_count(&self, c: usize) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = self.class_counts[c].load(Relaxed);
+        if v != u32::MAX {
+            return v;
+        }
+        let n = {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                unsafe { self.count_union_popcnt(c) }
+            } else {
+                self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.bitmap(BM_FIRST + c).iter().zip(self.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum()
+            }
+        };
+        self.class_counts[c].store(n, Relaxed);
+        n
+    }
+
+    #[inline]
+    pub(crate) fn double_count(&self, c: usize) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let v = self.double_counts[c].load(Relaxed);
+        if v != u32::MAX {
+            return v;
+        }
+        let n = {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("popcnt") {
+                unsafe { self.count_single_popcnt(BM_DOUBLE + c) }
+            } else {
+                self.bitmap(BM_DOUBLE + c).iter().map(|x| x.count_ones()).sum()
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                self.bitmap(BM_DOUBLE + c).iter().map(|x| x.count_ones()).sum()
+            }
+        };
+        self.double_counts[c].store(n, Relaxed);
+        n
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn count_union_popcnt(&self, c: usize) -> u32 {
+        let (a, b) = (self.bitmap(BM_FIRST + c), self.bitmap(BM_SECOND + c));
+        let mut s = 0u32;
+        for (&x, &y) in a.iter().zip(b) {
+            s += (x | y).count_ones();
+        }
+        s
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "popcnt")]
+    unsafe fn count_single_popcnt(&self, bm: usize) -> u32 {
+        let mut s = 0u32;
+        for &x in self.bitmap(bm) {
+            s += x.count_ones();
+        }
+        s
     }
 
     /// The highest `name_prior`.
     pub fn top_prior(&self) -> i8 {
         *self.top_prior.get_or_init(|| self.name_prior().iter().copied().max().unwrap_or(0))
+    }
+
+    pub(crate) fn max_mtime(&self) -> u32 {
+        *self.max_mtime.get_or_init(|| self.zones().iter().map(|z| z.max_mtime).max().unwrap_or(0))
     }
 
     /// The names with the highest keys (see `ByKey`).
@@ -489,16 +613,25 @@ impl Index {
                 cover -= 1;
                 n += count[(cover + 128) as usize];
             }
-            let (mut list, mut short) = (Vec::new(), vec![Vec::new(); 256]);
+            let mut at = [0usize; 256];
+            let mut acc = 0usize;
+            for key in (cover..=i8::MAX as i32).rev() {
+                let b = (key + 128) as usize;
+                at[b] = acc;
+                acc += count[b];
+            }
+            let mut list = vec![(0i8, 0u32); acc];
+            let mut short = vec![Vec::new(); 256];
             for (k, x) in info.iter().enumerate() {
                 if x.key as i32 >= cover {
-                    list.push((x.key, k as u32));
+                    let b = (x.key as i32 + 128) as usize;
+                    list[at[b]] = (x.key, k as u32);
+                    at[b] += 1;
                 }
                 if x.len as usize <= SHORT || x.stem as usize <= SHORT {
                     short[x.head as usize].push(k as u32);
                 }
             }
-            list.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
             let mut heads = vec![Vec::new(); 256];
             for &(_, k) in &list {
                 heads[info[k as usize].head as usize].push(k);
@@ -517,6 +650,19 @@ impl Index {
         }
         let at = self.off[Sec::Names as usize] + a;
         Name::Raw(s, &self.map[at..])
+    }
+
+    #[inline]
+    pub(crate) fn uname_into<'a>(&'a self, id: u32, buf: &'a mut Vec<u8>) -> (&'a [u8], Option<&'a [u8; 64]>) {
+        let (a, b) = self.name_span(id);
+        let s = &self.names()[a..b];
+        if s.first() != Some(&PACKED) {
+            let at = self.off[Sec::Names as usize] + a;
+            let wide = (s.len() <= 64).then(|| self.map[at..].get(..64)?.try_into().ok()).flatten();
+            return (s, wide);
+        }
+        let n = unpack_into(&s[1..], buf);
+        (&buf[..n], (n <= 64).then(|| buf[..64].try_into().unwrap()))
     }
 
     #[inline]
@@ -635,10 +781,45 @@ impl Index {
     /// The folders holding a regular file called `name`. (A name is stored
     /// once: its id is found first, then the entries that carry it.)
     pub fn holding(&self, name: &[u8]) -> Vec<Vec<u8>> {
-        let (info, len) = (self.name_info(), NameInfo::of(name, 0).len);
-        let Some(id) = (0..self.u).find(|&k| info[k].len == len && *self.uname(k as u32) == *name) else { return Vec::new() };
+        if self.u == 0 || name.is_empty() {
+            return Vec::new();
+        }
+        let want = NameInfo::of(name, 0);
+        let info = self.name_info();
+        let (a, b) = name.split_at(name.len() / 2);
+        let (ma, mb) = (char_mask(a), char_mask(b));
+        let mut bms: Vec<&[u64]> = Vec::new();
+        bms.push(self.bitmap(BM_START + start_hash(want.head)));
+        for c in 0..CLASSES {
+            if ma & (1 << c) != 0 {
+                bms.push(self.bitmap(BM_FIRST + c));
+            }
+            if mb & (1 << c) != 0 {
+                bms.push(self.bitmap(BM_SECOND + c));
+            }
+        }
+        let mut nbuf = Vec::new();
+        let mut found = None;
+        'outer: for w in 0..self.words {
+            let mut m = !0u64;
+            for bm in &bms {
+                m &= bm[w];
+                if m == 0 {
+                    continue 'outer;
+                }
+            }
+            while m != 0 {
+                let k = w * 64 + m.trailing_zeros() as usize;
+                m &= m - 1;
+                if k < self.u && info[k].len == want.len && info[k].head == want.head && self.uname_into(k as u32, &mut nbuf).0 == name {
+                    found = Some(k as u32);
+                    break 'outer;
+                }
+            }
+        }
+        let Some(id) = found else { return Vec::new() };
         let (mut path, mut out) = (Vec::new(), Vec::new());
-        for i in self.ents(id as u32).map(|i| i as usize).filter(|&i| self.kind(i) & 3 == KIND_FILE) {
+        for i in self.ents(id).map(|i| i as usize).filter(|&i| self.kind(i) & 3 == KIND_FILE) {
             self.path(i, &mut path);
             path.truncate(path.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1));
             out.push(path.clone());
@@ -731,35 +912,92 @@ impl Index {
         parent[0] = 0;
         drop(dir_of);
 
-        // Intern names in entry order.
-        let mut ids: HashMap<&[u8], u32, Fx> = HashMap::with_capacity_and_hasher(n / 3, Fx);
+        // Intern names in entry order using parallel pre-hashing + flat open-addressed table.
+        let hashes: Vec<u64> = (0..n)
+            .into_par_iter()
+            .with_min_len(1 << 14)
+            .map(|i| {
+                let nm = &names[name_off[i] as usize..][..name_len[i] as usize];
+                fast_hash(nm)
+            })
+            .collect();
+        let mut cap = (n / 2).next_power_of_two().max(64);
+        let mut mask = cap - 1;
+        let mut table = vec![0u64; cap];
         let mut ent_name = vec![0u32; n];
-        let mut uoff = vec![0u32];
+        let mut uoff = Vec::with_capacity(n / 3 + 1);
+        uoff.push(0u32);
         let mut unames: Vec<u8> = Vec::with_capacity(names.len() / 2);
+        let mut u = 0usize;
         for i in 0..n {
             let nm = &names[name_off[i] as usize..][..name_len[i] as usize];
-            let next = ids.len() as u32;
-            let id = *ids.entry(nm).or_insert_with(|| {
-                unames.extend_from_slice(nm);
-                uoff.push(unames.len() as u32);
-                next
-            });
+            let h = hashes[i];
+            let tag = h & !0xFFFF_FFFFu64;
+            let mut slot = h as usize & mask;
+            let id = loop {
+                let cur = table[slot];
+                if cur == 0 {
+                    let id = u as u32;
+                    table[slot] = tag | (id as u64 + 1);
+                    u += 1;
+                    unames.extend_from_slice(nm);
+                    uoff.push(unames.len() as u32);
+                    if u * 10 >= cap * 7 {
+                        cap *= 2;
+                        mask = cap - 1;
+                        table = vec![0u64; cap];
+                        for uid in 0..u {
+                            let uh = fast_hash(&unames[uoff[uid] as usize..uoff[uid + 1] as usize]);
+                            let mut s = uh as usize & mask;
+                            while table[s] != 0 {
+                                s = (s + 1) & mask;
+                            }
+                            table[s] = (uh & !0xFFFF_FFFFu64) | (uid as u64 + 1);
+                        }
+                    }
+                    break id;
+                }
+                if (cur & !0xFFFF_FFFFu64) == tag {
+                    let uid = (cur as u32 - 1) as usize;
+                    if &unames[uoff[uid] as usize..uoff[uid + 1] as usize] == nm {
+                        break uid as u32;
+                    }
+                }
+                slot = (slot + 1) & mask;
+            };
             ent_name[i] = id;
         }
-        let u = ids.len();
-        drop(ids);
-        // The names as stored: hash-like runs packed (see `pack_name`).
-        let (mut stored, mut soff) = (Vec::with_capacity(unames.len()), vec![0u32]);
-        for k in 0..u {
-            let nm = &unames[uoff[k] as usize..uoff[k + 1] as usize];
-            if !pack_name(nm, &mut stored) {
-                stored.extend_from_slice(nm);
+        drop((hashes, table));
+        // The names as stored: hash-like runs packed in parallel chunks.
+        const PACK_CHUNK: usize = 4096;
+        let packed_chunks: Vec<(Vec<u8>, Vec<u32>)> = (0..u.div_ceil(PACK_CHUNK))
+            .into_par_iter()
+            .map(|c| {
+                let a = c * PACK_CHUNK;
+                let b = (a + PACK_CHUNK).min(u);
+                let mut buf = Vec::with_capacity((uoff[b] - uoff[a]) as usize);
+                let mut lens = Vec::with_capacity(b - a);
+                for k in a..b {
+                    let nm = &unames[uoff[k] as usize..uoff[k + 1] as usize];
+                    let before = buf.len();
+                    if !pack_name(nm, &mut buf) {
+                        buf.extend_from_slice(nm);
+                    }
+                    lens.push((buf.len() - before) as u32);
+                }
+                (buf, lens)
+            })
+            .collect();
+        let stored_len: usize = packed_chunks.iter().map(|(b, _)| b.len()).sum();
+        let mut soff = Vec::with_capacity(u + 1);
+        soff.push(0u32);
+        for (_, lens) in &packed_chunks {
+            for &l in lens {
+                soff.push(*soff.last().unwrap() + l);
             }
-            soff.push(stored.len() as u32);
         }
         let words = u.div_ceil(64);
-        // Each 64-name block's word of every bitmap, then transposed so each
-        // bitmap is contiguous.
+        // Each 64-name block's word of every bitmap, transposed directly into the mmap below.
         let mut by_block = vec![0u64; words * NBITMAPS];
         by_block.par_chunks_mut(NBITMAPS).enumerate().for_each(|(w, out)| {
             for k in w * 64..(w * 64 + 64).min(u) {
@@ -768,13 +1006,6 @@ impl Index {
                 }
             }
         });
-        let mut ubits = vec![0u64; words * NBITMAPS];
-        ubits.par_chunks_mut(words).enumerate().for_each(|(b, out)| {
-            for (w, o) in out.iter_mut().enumerate() {
-                *o = by_block[w * NBITMAPS + b];
-            }
-        });
-        drop(by_block);
         enc.truncate(n);
         // Entries grouped by name (counting sort keeps them ascending).
         let mut ne_off = vec![0u32; u + 1];
@@ -829,8 +1060,8 @@ impl Index {
         let mut starts: Vec<u32> = (0..d as u32).filter(|&k| dir_len[k as usize] > 0).collect();
         starts.sort_unstable_by_key(|&k| dir_start[k as usize]);
         let nblocks = starts.len() + 1;
-        // Sizes, mtimes and the per-dir arrays go in `Runs`.
         let dir_parent: Vec<u32> = dir_entry.iter().map(|&e| parent[e as usize]).collect();
+        // Sizes, mtimes and the per-dir arrays go in `Runs`.
         let runs: [&[u32]; 7] = [&enc, &mtime[..n], &dir_entry, &dir_start, &dir_len, &end, &dir_parent];
         let shapes = runs.map(run_shapes);
         let run_words = shapes.each_ref().map(|s| s.iter().map(|r| r.1 as usize).sum());
@@ -840,17 +1071,36 @@ impl Index {
 
         // Write the blob, freeing each array once its last reader is done:
         // the build's peak is here, the blob beside the arrays it copies.
-        let (off, total) = layout(&section_lens(n, d, u, stored.len(), nblocks, shift, run_words));
+        let (off, total) = layout(&section_lens(n, d, u, stored_len, nblocks, shift, run_words));
         let mut m = MmapMut::map_anon(total).expect("anon map");
         let at = |s: Sec| off[s as usize]..;
         let put = |m: &mut [u8], v: &[u8]| m[..v.len()].copy_from_slice(v);
-        put(&mut m[at(Sec::NameBits)], as_bytes(&ubits));
-        drop(ubits);
+        {
+            let nb_len = words * NBITMAPS * 8;
+            if words > 0 {
+                m[off[Sec::NameBits as usize]..off[Sec::NameBits as usize] + nb_len].par_chunks_mut(words * 8).enumerate().for_each(|(b, out)| {
+                    for w in 0..words {
+                        out[w * 8..w * 8 + 8].copy_from_slice(&by_block[w * NBITMAPS + b].to_ne_bytes());
+                    }
+                });
+            }
+        }
+        drop(by_block);
         put(&mut m[at(Sec::NameBase)], as_bytes(&soff.iter().step_by(1 << shift).copied().collect::<Vec<_>>()));
         put(&mut m[at(Sec::NameOff)], as_bytes(&soff.iter().enumerate().map(|(k, &o)| (o - soff[k >> shift << shift]) as u16).collect::<Vec<_>>()));
-        put(&mut m[at(Sec::Names)], &stored);
-        put_bits(&mut m[at(Sec::EntName)], ent_name.iter().copied(), width(u));
-        put_bits(&mut m[at(Sec::Kind)], kind[..n].iter().map(|&k| k as u32), 4);
+        {
+            let mut dest = &mut m[off[Sec::Names as usize]..off[Sec::Names as usize] + stored_len];
+            let mut pairs: Vec<(&[u8], &mut [u8])> = Vec::with_capacity(packed_chunks.len());
+            for (buf, _) in &packed_chunks {
+                let (mine, tail) = dest.split_at_mut(buf.len());
+                pairs.push((buf.as_slice(), mine));
+                dest = tail;
+            }
+            pairs.into_par_iter().for_each(|(src, dst)| dst.copy_from_slice(src));
+        }
+        drop(packed_chunks);
+        put_bits_par(&mut m[at(Sec::EntName)], &ent_name, width(u));
+        put_nibbles_par(&mut m[at(Sec::Kind)], &kind[..n]);
         let mut bits = vec![0u64; n.div_ceil(64)];
         for s in std::iter::once(0).chain(starts.iter().map(|&k| dir_start[k as usize])) {
             bits[s as usize / 64] |= 1 << (s % 64);
@@ -860,36 +1110,88 @@ impl Index {
         put(&mut m[at(Sec::ParentRank)], as_bytes(&rank));
         put_bits(&mut m[at(Sec::ParentMap)], std::iter::once(0).chain(starts.iter().copied()), width(d));
         drop((bits, rank, starts));
-        put_runs(&mut m[at(Sec::Size)], &enc, &shapes[0]);
-        put_runs(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
+        put_runs_par(&mut m[at(Sec::Size)], &enc, &shapes[0]);
+        put_runs_par(&mut m[at(Sec::Mtime)], &mtime[..n], &shapes[1]);
         put(&mut m[at(Sec::Zones)], as_bytes(&zones(&kind[..n], &enc, &mtime[..n])));
         drop((kind, enc, mtime));
-        put_runs(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
-        put_runs(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
-        put_runs(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
-        put_runs(&mut m[at(Sec::DirEnd)], &end, &shapes[5]);
-        put_runs(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
+        put_runs_par(&mut m[at(Sec::DirEntry)], &dir_entry, &shapes[2]);
+        put_runs_par(&mut m[at(Sec::DirStart)], &dir_start, &shapes[3]);
+        put_runs_par(&mut m[at(Sec::DirLen)], &dir_len, &shapes[4]);
+        put_runs_par(&mut m[at(Sec::DirEnd)], &end, &shapes[5]);
+        put_runs_par(&mut m[at(Sec::DirParent)], &dir_parent, &shapes[6]);
         put(&mut m[at(Sec::DirPrior)], as_bytes(&prior));
         drop((dir_entry, dir_start, dir_len, end, dir_parent, shapes));
         // Each name's entries best location prior first (then ascending): a
         // search visiting them can stop at the first that cannot make it.
-        ne.par_sort_unstable_by_key(|&e| (ent_name[e as usize], std::cmp::Reverse(prior[parent[e as usize] as usize]), e));
-        put_bits(&mut m[at(Sec::NameEntsOff)], ne_off.iter().copied(), width(n + 1));
-        put_bits(&mut m[at(Sec::NameEnts)], ne.iter().copied(), width(n));
-        drop((ne_off, ne));
-        let mut name_prior = vec![i8::MIN; u];
-        for (i, &k) in ent_name.iter().enumerate().skip(1) {
-            name_prior[k as usize] = name_prior[k as usize].max(prior[parent[i] as usize]);
+        // Counting sort already grouped `ne` by `ent_name` (ascending `e`):
+        // only sort slices with more than one entry and varying `prior`.
+        let mut slices: Vec<(usize, usize, &mut [u32])> = Vec::new();
+        let mut rest_ne = ne.as_mut_slice();
+        let mut cur_off = 0usize;
+        const SORT_CHUNK: usize = 4096;
+        let mut k = 0;
+        while k < u {
+            let end_k = (k + SORT_CHUNK).min(u);
+            let end_off = ne_off[end_k] as usize;
+            let (mine, tail) = rest_ne.split_at_mut(end_off - cur_off);
+            slices.push((k, end_k, mine));
+            rest_ne = tail;
+            cur_off = end_off;
+            k = end_k;
         }
+        slices.into_par_iter().for_each(|(a, b, chunk)| {
+            let base = ne_off[a] as usize;
+            for k in a..b {
+                let s = ne_off[k] as usize - base;
+                let e = ne_off[k + 1] as usize - base;
+                if e - s <= 1 {
+                    continue;
+                }
+                let sl = &mut chunk[s..e];
+                let p0 = prior[parent[sl[0] as usize] as usize];
+                if sl[1..].iter().any(|&x| prior[parent[x as usize] as usize] != p0) {
+                    sl.sort_unstable_by_key(|&x| (std::cmp::Reverse(prior[parent[x as usize] as usize]), x));
+                }
+            }
+        });
+        put_bits_par(&mut m[at(Sec::NameEntsOff)], &ne_off, width(n + 1));
+        put_bits_par(&mut m[at(Sec::NameEnts)], &ne, width(n));
+        let root_name = ent_name.first().copied().unwrap_or(u32::MAX) as usize;
+        let name_prior: Vec<i8> = (0..u)
+            .into_par_iter()
+            .with_min_len(1 << 13)
+            .map(|k| {
+                let s = ne_off[k] as usize;
+                let e = ne_off[k + 1] as usize;
+                if s == e {
+                    i8::MIN
+                } else if k == root_name {
+                    ne[s..e].iter().filter(|&&x| x != 0).map(|&x| prior[parent[x as usize] as usize]).max().unwrap_or(i8::MIN)
+                } else {
+                    prior[parent[ne[s] as usize] as usize]
+                }
+            })
+            .collect();
+        drop((ne_off, ne));
         put(&mut m[at(Sec::NamePrior)], as_bytes(&name_prior));
-        let info: Vec<NameInfo> =
-            (0..u).into_par_iter().map(|k| NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k])).collect();
-        put(&mut m[at(Sec::NameInfo)], as_bytes(&info));
+        {
+            const NI_SIZE: usize = std::mem::size_of::<NameInfo>();
+            let ni_len = u * NI_SIZE;
+            m[off[Sec::NameInfo as usize]..off[Sec::NameInfo as usize] + ni_len].par_chunks_mut(NI_SIZE * 4096).enumerate().for_each(|(c, out)| {
+                let a = c * 4096;
+                let b = (a + 4096).min(u);
+                for k in a..b {
+                    let ni = NameInfo::of(&unames[uoff[k] as usize..uoff[k + 1] as usize], name_prior[k]);
+                    let dst = &mut out[(k - a) * NI_SIZE..(k - a + 1) * NI_SIZE];
+                    dst.copy_from_slice(as_bytes(std::slice::from_ref(&ni)));
+                }
+            });
+        }
         let (table, slots) = ext_slots(&unames, &uoff);
         put(&mut m[at(Sec::NameExt)], &slots);
         put(&mut m[at(Sec::Exts)], as_bytes(&table));
         let f: Vec<u64> =
-            [n, d, u, stored.len(), event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
+            [n, d, u, stored_len, event_id as usize, synced_at as usize, nblocks, shift].into_iter().chain(run_words).map(|v| v as u64).collect();
         m[..HDR].copy_from_slice(&header(MAGIC, &f));
         Index::from_map(m.make_read_only().unwrap()).unwrap()
     }
@@ -923,8 +1225,11 @@ impl Index {
             off,
             map,
             plan: std::sync::OnceLock::new(),
+            class_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
+            double_counts: std::array::from_fn(|_| std::sync::atomic::AtomicU32::new(u32::MAX)),
             counts: std::sync::OnceLock::new(),
             top_prior: std::sync::OnceLock::new(),
+            max_mtime: std::sync::OnceLock::new(),
             by_key: std::sync::OnceLock::new(),
         })
     }
@@ -962,19 +1267,21 @@ impl Index {
     /// Fault in the arrays every query scans so the first one is fast; the
     /// rest (sizes, mtimes, dir tables) page in on demand.
     pub fn prefault(&self) {
+        let start = self.off[Sec::NameBits as usize];
+        let end = self.off[Sec::Size as usize];
         let mut sum = 0u8;
-        for s in [Sec::NameBits, Sec::NameBase, Sec::NameOff, Sec::Names, Sec::EntName, Sec::Kind, Sec::Parent, Sec::ParentRank, Sec::ParentMap] {
-            let start = self.off[s as usize];
-            let end = self.off.get(s as usize + 1).copied().unwrap_or(self.map.len());
-            for i in (start..end).step_by(16 * 1024) {
-                sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
-            }
+        for i in (start..end).step_by(16 * 1024) {
+            sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(self.map.as_ptr().add(i)) });
         }
         std::hint::black_box(sum);
         // Built here rather than by the first search that needs them (~5
         // ms each), which after a compaction would be the next keystroke.
-        self.class_counts();
+        for c in 0..CLASSES {
+            self.class_count(c);
+            self.double_count(c);
+        }
         self.top_prior();
+        self.max_mtime();
         self.by_key();
         self.memo_plan();
     }
@@ -1148,13 +1455,61 @@ fn bits_len(len: usize, w: u32) -> usize {
     (len * w as usize).div_ceil(8) + 8
 }
 
-/// Write `v` into zeroed `out` as `Bits` of width `w`.
 fn put_bits(out: &mut [u8], v: impl Iterator<Item = u32>, w: u32) {
+    if w == 0 {
+        return;
+    }
     for (i, x) in v.enumerate() {
         let b = i * w as usize;
         let o: &mut [u8; 8] = (&mut out[b / 8..][..8]).try_into().unwrap();
         *o = (u64::from_le_bytes(*o) | (x as u64) << (b % 8)).to_le_bytes();
     }
+}
+
+fn put_bits_par(out: &mut [u8], v: &[u32], w: u32) {
+    if w == 0 || v.is_empty() {
+        return;
+    }
+    const ITEMS: usize = 64 * 256;
+    let chunk_bytes = (ITEMS * w as usize) / 8;
+    let total = bits_len(v.len(), w);
+    out[..total].par_chunks_mut(chunk_bytes).zip(v.par_chunks(ITEMS)).for_each(|(dst, src)| {
+        let mut acc = 0u64;
+        let mut bits = 0u32;
+        let mut at = 0usize;
+        for &x in src {
+            acc |= (x as u64) << bits;
+            bits += w;
+            if bits >= 64 {
+                dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+                at += 8;
+                bits -= 64;
+                acc = if bits == 0 { 0 } else { (x as u64) >> (w - bits) };
+            }
+        }
+        if bits > 0 {
+            dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+        }
+    });
+}
+
+/// Write 4-bit values into zeroed `out` in parallel.
+fn put_nibbles_par(out: &mut [u8], v: &[u8]) {
+    if v.is_empty() {
+        return;
+    }
+    const ITEMS: usize = 64 * 512;
+    let chunk_bytes = ITEMS / 2;
+    let total = bits_len(v.len(), 4);
+    out[..total].par_chunks_mut(chunk_bytes).zip(v.par_chunks(ITEMS)).for_each(|(dst, src)| {
+        let pairs = src.len() / 2;
+        for j in 0..pairs {
+            dst[j] = (src[j * 2] & 0xf) | ((src[j * 2 + 1] & 0xf) << 4);
+        }
+        if src.len() & 1 != 0 {
+            dst[pairs] = src[pairs * 2] & 0xf;
+        }
+    });
 }
 
 /// Values in runs of 64, each run as its minimum plus every value's excess
@@ -1187,18 +1542,76 @@ impl Runs<'_> {
 /// Each run's minimum and width (see `Runs`).
 fn run_shapes(v: &[u32]) -> Vec<(u32, u32)> {
     let shape = |c: &[u32]| c.iter().fold((u32::MAX, 0), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-    v.chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect()
+    if v.len() < 4096 {
+        return v.chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect();
+    }
+    v.par_chunks(64).map(shape).map(|(lo, hi)| (lo, u32::BITS - (hi - lo).leading_zeros())).collect()
 }
 
 /// Write `v` into zeroed `out` as `Runs` of these `run_shapes`.
-fn put_runs(out: &mut [u8], v: &[u32], shapes: &[(u32, u32)]) {
-    let mut at = shapes.len() + 1;
-    for (r, (c, &(lo, w))) in v.chunks(64).zip(shapes).enumerate() {
-        out[r * 8..][..8].copy_from_slice(&(lo as u64 | (at as u64) << 32).to_le_bytes());
-        put_bits(&mut out[at * 8..], c.iter().map(|&x| x - lo), w);
+fn put_runs_par(out: &mut [u8], v: &[u32], shapes: &[(u32, u32)]) {
+    let hdr_words = shapes.len() + 1;
+    let mut offs = Vec::with_capacity(shapes.len() + 1);
+    let mut at = hdr_words;
+    for &(lo, w) in shapes {
+        offs.push((lo, w, at));
         at += w as usize;
     }
     out[shapes.len() * 8 + 4..][..4].copy_from_slice(&(at as u32).to_le_bytes());
+    let (hdr, body) = out.split_at_mut(hdr_words * 8);
+    if shapes.len() < 256 {
+        for (r, (c, &(lo, w, pos))) in v.chunks(64).zip(&offs).enumerate() {
+            hdr[r * 8..][..8].copy_from_slice(&(lo as u64 | (pos as u64) << 32).to_le_bytes());
+            put_bits(&mut body[(pos - hdr_words) * 8..], c.iter().map(|&x| x - lo), w);
+        }
+        return;
+    }
+    const RUNS_CHUNK: usize = 256;
+    let mut work: Vec<(usize, usize, &mut [u8], &mut [u8])> = Vec::new();
+    let mut rem_hdr = &mut hdr[..shapes.len() * 8];
+    let mut rem_body = body;
+    let mut cur_word = hdr_words;
+    let mut r = 0;
+    while r < shapes.len() {
+        let end_r = (r + RUNS_CHUNK).min(shapes.len());
+        let end_word = if end_r < shapes.len() { offs[end_r].2 } else { at };
+        let (h_mine, h_tail) = rem_hdr.split_at_mut((end_r - r) * 8);
+        let (b_mine, b_tail) = rem_body.split_at_mut((end_word - cur_word) * 8);
+        work.push((r, end_r, h_mine, b_mine));
+        rem_hdr = h_tail;
+        rem_body = b_tail;
+        cur_word = end_word;
+        r = end_r;
+    }
+    work.into_par_iter().for_each(|(a, b, h_dst, b_dst)| {
+        let base_word = offs[a].2;
+        for r in a..b {
+            let (lo, w, pos) = offs[r];
+            h_dst[(r - a) * 8..][..8].copy_from_slice(&(lo as u64 | (pos as u64) << 32).to_le_bytes());
+            if w == 0 {
+                continue;
+            }
+            let c = &v[r * 64..(r * 64 + 64).min(v.len())];
+            let dst = &mut b_dst[(pos - base_word) * 8..];
+            let mut acc = 0u64;
+            let mut bits = 0u32;
+            let mut at = 0usize;
+            for &x in c {
+                let d = (x - lo) as u64;
+                acc |= d << bits;
+                bits += w;
+                if bits >= 64 {
+                    dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+                    at += 8;
+                    bits -= 64;
+                    acc = if bits == 0 { 0 } else { d >> (w - bits) };
+                }
+            }
+            if bits > 0 {
+                dst[at..at + 8].copy_from_slice(&acc.to_le_bytes());
+            }
+        }
+    });
 }
 
 /// Entries per `Zone`.
@@ -1220,6 +1633,7 @@ pub struct Zone {
 
 pub(crate) fn zones(kind: &[u8], size: &[u32], mtime: &[u32]) -> Vec<Zone> {
     (0..kind.len().div_ceil(ZONE))
+        .into_par_iter()
         .map(|z| {
             let r = z * ZONE..((z + 1) * ZONE).min(kind.len());
             Zone {
@@ -1230,6 +1644,22 @@ pub(crate) fn zones(kind: &[u8], size: &[u32], mtime: &[u32]) -> Vec<Zone> {
             }
         })
         .collect()
+}
+
+#[inline]
+fn fast_hash(bytes: &[u8]) -> u64 {
+    let mut h = (bytes.len() as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_le_bytes(c);
+        h = (h.rotate_left(5) ^ w).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    if !rem.is_empty() {
+        let mut w = [0u8; 8];
+        w[..rem.len()].copy_from_slice(rem);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(w)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    h ^ (h >> 33)
 }
 
 /// Sizes in 4 bytes: exact below 2 GiB, 2 MiB granularity above.
@@ -1403,5 +1833,161 @@ mod tests {
         let mut p = Vec::new();
         idx.path(idx.n - 1, &mut p);
         assert_eq!(p, b"/d".repeat(301));
+    }
+
+    #[test]
+    fn unpack_into_matches_unpack() {
+        let cases: &[&[u8]] = &[
+            b"plain.txt",
+            b"0123456789abcdef",
+            b"0123456789abcdefa",
+            b"0123456789ABCDEF0123456789ABCDEF",
+            b"prefix-deadbeef0123456789abcdef01234567-suffix.log",
+            b"01234567-89ab-cdef-0123-456789abcdef",
+            b"chunk_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.bin",
+        ];
+        let mut packed = Vec::new();
+        let mut reuse = Vec::new();
+        for &raw in cases {
+            packed.clear();
+            let is_packed = pack_name(raw, &mut packed);
+            if is_packed {
+                let expected = unpack(&packed[1..]);
+                assert_eq!(&*expected, raw);
+                let len = unpack_into(&packed[1..], &mut reuse);
+                assert_eq!(&reuse[..len], raw);
+            } else {
+                assert!(raw.len() < HEX_RUN || raw.windows(HEX_RUN).all(|w| !w.iter().all(|b| b.is_ascii_hexdigit())));
+            }
+        }
+    }
+
+    #[test]
+    fn holding_lazy_counts_and_parallel_build() {
+        let mut ls = Vec::new();
+        let mut root_names = Vec::new();
+        let mut root_ents = Vec::new();
+        let push_ent = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size: 42, mtime, child });
+        };
+        // /home (id 1), /node_modules (id 2), /Applications (id 3)
+        push_ent(&mut root_names, &mut root_ents, b"home", KIND_DIR, 100, 1);
+        push_ent(&mut root_names, &mut root_ents, b"node_modules", KIND_DIR, 200, 2);
+        push_ent(&mut root_names, &mut root_ents, b"Applications", KIND_DIR, 300, 3);
+        ls.push(Listing { id: 0, names: root_names, ents: root_ents });
+
+        for (dir_id, extra_mtime) in [(1u32, 1_700_000_000u32), (2, 1_600_000_000), (3, 1_650_000_000)] {
+            let mut names = Vec::new();
+            let mut ents = Vec::new();
+            push_ent(&mut names, &mut ents, b"shared.txt", KIND_FILE, extra_mtime, NONE);
+            push_ent(&mut names, &mut ents, b".env", KIND_FILE, extra_mtime, NONE);
+            push_ent(&mut names, &mut ents, b"0123456789abcdef0123456789abcdef.dat", KIND_FILE, extra_mtime, NONE);
+            for i in 0..40u32 {
+                let nm = format!("item_{dir_id}_{i:02}.rs");
+                push_ent(&mut names, &mut ents, nm.as_bytes(), KIND_FILE, 1000 + i, NONE);
+            }
+            ls.push(Listing { id: dir_id, names, ents });
+        }
+        let idx = Index::build(ls, 7, 123, b"/home");
+
+        // holding() matches only KIND_FILE entries and returns parent paths.
+        let mut paths = idx.holding(b"shared.txt");
+        paths.sort();
+        assert_eq!(paths, vec![b"/Applications".to_vec(), b"/home".to_vec(), b"/node_modules".to_vec()]);
+        let mut dot_paths = idx.holding(b".env");
+        dot_paths.sort();
+        assert_eq!(dot_paths, vec![b"/Applications".to_vec(), b"/home".to_vec(), b"/node_modules".to_vec()]);
+        assert!(idx.holding(b"home").is_empty());
+        assert!(idx.holding(b"missing.txt").is_empty());
+
+        // Lazy class_count / double_count and aggregate accessors match raw bitmap popcounts.
+        for c in 0..CLASSES {
+            let expected: u32 = idx.bitmap(BM_FIRST + c).iter().zip(idx.bitmap(BM_SECOND + c)).map(|(a, b)| (a | b).count_ones()).sum();
+            assert_eq!(idx.class_count(c), expected);
+            assert_eq!(idx.class_counts()[c], expected);
+            let expected_dbl: u32 = idx.bitmap(BM_DOUBLE + c).iter().map(|w| w.count_ones()).sum();
+            assert_eq!(idx.double_count(c), expected_dbl);
+            assert_eq!(idx.double_counts()[c], expected_dbl);
+        }
+
+        // max_mtime, name_prior, and by_key invariants.
+        assert_eq!(idx.max_mtime(), 1_700_000_000);
+        // Duplicate name entries must be ordered by descending parent prior, then ascending entry id.
+        let shared_id = (0..idx.u as u32).find(|&k| &*idx.uname(k) == b"shared.txt").unwrap();
+        let ents: Vec<u32> = idx.ents(shared_id).collect();
+        assert_eq!(ents.len(), 3);
+        let priors: Vec<i8> = ents.iter().map(|&e| idx.dir_prior()[idx.parent(e as usize) as usize]).collect();
+        assert!(priors.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(idx.name_prior()[shared_id as usize], priors[0]);
+
+        // by_key counting sort keeps descending order of key.
+        let bk = idx.by_key();
+        assert!(bk.list.windows(2).all(|w| w[0].0 >= w[1].0));
+    }
+
+    #[test]
+    fn parallel_build_crosses_chunk_thresholds() {
+        let mut ls = Vec::new();
+        let push = |names: &mut Vec<u8>, ents: &mut Vec<RawEnt>, nm: &[u8], kind: u8, size: u64, mtime: u32, child: u32| {
+            let off = names.len() as u32;
+            names.extend_from_slice(nm);
+            ents.push(RawEnt { name_off: off, name_len: nm.len() as u16, kind, size, mtime, child });
+        };
+        let mut rn = Vec::new();
+        let mut re = Vec::new();
+        push(&mut rn, &mut re, b"home", KIND_DIR, 0, 100, 1);
+        push(&mut rn, &mut re, b"node_modules", KIND_DIR, 0, 100, 2);
+        push(&mut rn, &mut re, b"Applications", KIND_DIR, 0, 100, 3);
+        ls.push(Listing { id: 0, names: rn, ents: re });
+
+        // 3 dirs x 6,000 files = 18,000 entries (> 16,384 for put_bits_par / put_runs_par,
+        // > 4,096 unique names for PACK_CHUNK / SORT_CHUNK / run_shapes).
+        for (dir_id, base_mtime) in [(1u32, 1_700_000_000u32), (2, 1_600_000_000), (3, 1_650_000_000)] {
+            let mut names = Vec::new();
+            let mut ents = Vec::new();
+            for i in 0..6_000u32 {
+                let nm = if i % 50 == 0 {
+                    format!("deadbeef0123456789abcdef{:08x}.dat", i)
+                } else if i < 2_000 {
+                    format!("dup_{i:04}.rs")
+                } else {
+                    format!("uniq_{dir_id}_{i:04}.txt")
+                };
+                let kind = if i % 17 == 0 { crate::walk::KIND_LINK } else { KIND_FILE };
+                push(&mut names, &mut ents, nm.as_bytes(), kind, (i as u64) * 16, base_mtime + i, NONE);
+            }
+            ls.push(Listing { id: dir_id, names, ents });
+        }
+        let idx = Index::build(ls, 99, 1_700_006_000, b"/home");
+        assert_eq!(idx.n, 1 + 3 + 18_000);
+        assert!(idx.u > 12_000);
+        assert_eq!(idx.max_mtime(), 1_700_005_999);
+        // Spot-check packed hex name, multi-dir dup sorting by prior, and lookup roundtrip.
+        let mut p = Vec::new();
+        for probe in [
+            b"/home/dup_0005.rs".as_slice(),
+            b"/node_modules/dup_0005.rs",
+            b"/Applications/deadbeef0123456789abcdef00000032.dat",
+            b"/home/uniq_1_5999.txt",
+        ] {
+            let e = idx.lookup(probe).unwrap();
+            idx.path(e as usize, &mut p);
+            assert_eq!(p.as_slice(), probe);
+        }
+        let dup_id = idx.ent_name(idx.lookup(b"/home/dup_0005.rs").unwrap() as usize);
+        let priors: Vec<i8> = idx.ents(dup_id).map(|e| idx.dir_prior()[idx.parent(e as usize) as usize]).collect();
+        assert_eq!(priors.len(), 3);
+        assert!(priors.windows(2).all(|w| w[0] >= w[1]));
+        assert_eq!(idx.name_prior()[dup_id as usize], priors[0]);
+
+        // Verify put_nibbles_par matches put_bits across odd lengths and chunk boundaries.
+        let vals: Vec<u8> = (0..40_003).map(|i| (i % 16) as u8).collect();
+        let mut a = vec![0u8; bits_len(vals.len(), 4)];
+        let mut b = vec![0u8; bits_len(vals.len(), 4)];
+        put_nibbles_par(&mut a, &vals);
+        put_bits(&mut b, vals.iter().map(|&x| x as u32), 4);
+        assert_eq!(a, b);
     }
 }
