@@ -82,6 +82,10 @@ pub struct Status {
     pub full_disk_access: bool,
     /// Writes the index files (false: following another process's).
     pub owner: bool,
+    /// Why some changes go unheard until a restart (Linux: inotify's watch
+    /// limit reached).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch_error: Option<String>,
 }
 
 /// A folder listed on its own on the first run (see `Shared::with_names`).
@@ -154,6 +158,7 @@ fn log(msg: impl AsRef<str>) {
 
 /// Never let indexing download iCloud placeholders: on the calling thread,
 /// opening or listing a dataless file fails fast instead of materializing it.
+#[cfg(target_os = "macos")]
 pub fn no_materialize() {
     unsafe extern "C" {
         fn setiopolicy_np(iotype: i32, scope: i32, policy: i32) -> i32;
@@ -161,6 +166,10 @@ pub fn no_materialize() {
     // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_THREAD, OFF
     unsafe { setiopolicy_np(3, 1, 1) };
 }
+
+/// Linux has no dataless files to materialize.
+#[cfg(target_os = "linux")]
+pub fn no_materialize() {}
 
 /// Searches run here, at user-interactive QoS: an app's background executor
 /// (or any low-QoS caller) would otherwise put the scan on efficiency cores.
@@ -180,7 +189,7 @@ fn pool() -> &'static rayon::ThreadPool {
         rayon::ThreadPoolBuilder::new()
             .thread_name(|i| format!("fsearch-search-{i}"))
             .start_handler(|_| {
-                unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+                crate::sys::set_qos(crate::sys::Qos::UserInteractive);
                 crate::alloc::keep_on_this_thread();
             })
             .build()
@@ -203,7 +212,7 @@ fn warmer() -> &'static std::thread::Thread {
     static T: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
     T.get_or_init(|| {
         let t = std::thread::Builder::new().name("fsearch-warm".into()).spawn(|| {
-            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+            crate::sys::set_qos(crate::sys::Qos::UserInteractive);
             loop {
                 let (from, until, now) = (WARM_FROM.load(Ordering::SeqCst), WARM_UNTIL.load(Ordering::SeqCst), now_ns());
                 if now >= until {
@@ -248,6 +257,11 @@ impl Engine {
         if opts.home.len() > 1 && opts.home.ends_with('/') {
             opts.home = opts.home.trim_end_matches('/').to_string();
         }
+        // Home is what inotify watches, by its real path, as the index has it.
+        #[cfg(target_os = "linux")]
+        let _ = fsevents::ROOTS.set(vec![
+            Path::new(&opts.home).canonicalize().map_or_else(|_| opts.home.clone().into_bytes(), |p| p.into_os_string().into_encoded_bytes()),
+        ]);
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
         let lock = std::fs::File::create(opts.dir.join("daemon.lock")).map_err(|e| e.to_string())?;
@@ -484,6 +498,10 @@ impl Engine {
             content_pending: self.s.content_pending.load(Ordering::Relaxed),
             full_disk_access: walk::SKIP.get().is_none(),
             owner: self.s.owner(),
+            #[cfg(target_os = "macos")]
+            watch_error: None,
+            #[cfg(target_os = "linux")]
+            watch_error: fsevents::error(),
         }
     }
 
@@ -593,7 +611,7 @@ impl Shared {
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder
         // from being listed that often anyway.
-        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours);
+        let new = fsevents::watch(since, self.wake.clone(), n, &self.ours, self.owner());
         *self.stream.lock().unwrap() = Some(new);
     }
 
@@ -639,6 +657,15 @@ fn try_upgrade(s: &Arc<Shared>) -> bool {
     }
     s.owner.store(true, Ordering::Relaxed);
     log("took over the index from a previous owner");
+    // On Linux a follower tails the owner's journal: watching home now
+    // from its last applied event, it relists what nobody heard meanwhile.
+    #[cfg(target_os = "linux")]
+    {
+        let applied = s.live.read().unwrap().as_ref().map(|l| l.event_id);
+        if let Some(id) = applied {
+            s.watch(id);
+        }
+    }
     *s.content.write().unwrap() = Content::open(s.dir.join("content"));
     rescan_unskipped(s);
     start_content(s);
@@ -749,6 +776,7 @@ fn wait_for_index(s: &Arc<Shared>) -> Option<Index> {
     }
 }
 
+#[cfg(target_os = "macos")]
 #[rustfmt::skip]
 const GATED_IN_HOME: &[&str] = &[
     "Desktop", "Documents", "Downloads", "Library/Mobile Documents", "Library/Containers", "Library/Group Containers",
@@ -756,22 +784,36 @@ const GATED_IN_HOME: &[&str] = &[
 ];
 
 /// Folders macOS guards with a consent prompt (or that hold other volumes).
+#[cfg(target_os = "macos")]
 pub fn gated(home: &str) -> Vec<Vec<u8>> {
     let home = home.trim_end_matches('/');
     GATED_IN_HOME.iter().map(|d| format!("{home}/{d}").into_bytes()).chain([b"/Volumes".to_vec()]).collect()
 }
 
+/// Linux guards no folder with a consent prompt.
+#[cfg(target_os = "linux")]
+pub fn gated(_home: &str) -> Vec<Vec<u8>> {
+    Vec::new()
+}
+
 /// The system TCC database is readable only with Full Disk Access, and
 /// trying without it fails immediately (no prompt).
+#[cfg(target_os = "macos")]
 pub fn has_full_disk_access() -> bool {
     std::fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
 }
 
-fn content_pool(threads: usize, qos: libc::qos_class_t) -> rayon::ThreadPool {
+/// Linux has no Full Disk Access: what the user may read is what we read.
+#[cfg(target_os = "linux")]
+pub fn has_full_disk_access() -> bool {
+    true
+}
+
+fn content_pool(threads: usize, qos: crate::sys::Qos) -> rayon::ThreadPool {
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
-        .start_handler(move |_| unsafe {
-            libc::pthread_set_qos_class_self_np(qos, 0);
+        .start_handler(move |_| {
+            crate::sys::set_qos(qos);
             no_materialize();
         })
         .build()
@@ -781,8 +823,8 @@ fn content_pool(threads: usize, qos: libc::qos_class_t) -> rayon::ThreadPool {
 fn content_loop(shared: &Shared, rx: Receiver<Resync>) {
     // Indexing file contents is background work: utility QoS keeps it off
     // the user's way (lower CPU priority and IO tier).
-    unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
-    let pool = content_pool(4, libc::qos_class_t::QOS_CLASS_UTILITY);
+    crate::sys::set_qos(crate::sys::Qos::Utility);
+    let pool = content_pool(4, crate::sys::Qos::Utility);
     let home = shared.home.as_bytes().to_vec();
     // First run, while the whole disk is listed: index the folders searches
     // ask about from their early indexes. (A request that comes as the
@@ -887,7 +929,7 @@ fn sync_wants(shared: &Shared, pool: &rayon::ThreadPool, wants: Vec<(Vec<u8>, bo
     let fast;
     let pool = if first {
         let threads = std::thread::available_parallelism().map_or(8, |n| n.get()).min(8);
-        fast = content_pool(threads, libc::qos_class_t::QOS_CLASS_USER_INITIATED);
+        fast = content_pool(threads, crate::sys::Qos::UserInitiated);
         &fast
     } else {
         pool
@@ -951,14 +993,24 @@ fn full_build(shared: &Shared, event_id: u64) -> Index {
     if saved.is_ok() { Index::load(&path).unwrap_or(idx) } else { idx }
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
 
 /// Hand freed allocator memory back to the OS after big transient work
 /// (index builds, content batches) instead of letting malloc cache it.
+#[cfg(target_os = "macos")]
 fn release_memory() {
     unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
+#[cfg(target_os = "linux")]
+fn release_memory() {
+    #[cfg(target_env = "gnu")]
+    unsafe {
+        libc::malloc_trim(0)
+    };
 }
 
 fn compact(shared: &Shared) {
@@ -999,7 +1051,14 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         let g = shared.live.read().unwrap();
         let live = g.as_ref().unwrap();
         let from = live.synced_at.saturating_sub(SYNC_MARGIN);
-        (from, live.changed_dirs(from))
+        #[cfg(target_os = "macos")]
+        let dirs = live.changed_dirs(from);
+        // A write in place changes a file's size and date but not its
+        // folder's, and with no history to say which files it touched,
+        // every file is checked.
+        #[cfg(target_os = "linux")]
+        let dirs = live.stale_dirs(from);
+        (from, dirs)
     };
     dirs.extend(shared.content.read().unwrap().changed_dirs(from));
     dirs.sort();
@@ -1187,6 +1246,11 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
     let mut gap: Option<(u64, Instant)> = None;
     // Replays in a row that dropped again; the third falls back to a relist.
     let mut replays = 0;
+    // The stream of the last of those, told apart from a replay of a save.
+    let mut retry_stream = None;
+    // A replay of a save dropped, so its retry is that save's second try;
+    // and that retry's stream.
+    let (mut save_dropped, mut save_retry) = (false, None);
     // A relist due inside RELIST_COOLDOWN, as (why, root flags).
     let mut relist_due: Option<(&'static str, u32)> = None;
     let mut last_relist: Option<Instant> = None;
@@ -1206,6 +1270,11 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         let mut wait = if gap.is_some() && relist_due.is_none() { Duration::from_millis(250) } else { Duration::from_secs(60) };
         if let Some(w) = pace.wait(Instant::now()) {
             wait = wait.min(w);
+        }
+        // A Linux follower hears only its owner's journal, so nothing wakes it
+        // when the owner dies.
+        if !shared.owner() && cfg!(target_os = "linux") {
+            wait = wait.min(FOLLOW_EVERY);
         }
         // Wake when the compaction quiet window closes while enough is
         // pending, when a deferred relist's cooldown ends (now, if it
@@ -1237,6 +1306,7 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         // rather than at its next periodic check.
         let owner_wrote = events.iter().any(|e| under(&e.path, ours));
         let (mut rebuild, mut root_flags, had_events) = (false, 0, !events.is_empty());
+        let mut save_replay_dropped = None;
         if had_events {
             last_events = Instant::now();
         }
@@ -1253,8 +1323,19 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
                     // covered by the stream that replaced it.
                     if e.flags & (USER_DROPPED | KERNEL_DROPPED) == USER_DROPPED {
                         if e.stream == current {
-                            let from = if shared.replaying.load(Ordering::Relaxed) { shared.since.load(Ordering::Relaxed) } else { last_good };
+                            let replaying = shared.replaying.load(Ordering::Relaxed);
+                            let from = if replaying { shared.since.load(Ordering::Relaxed) } else { last_good };
                             gap = Some((gap.map_or(from, |(g, _)| g.min(from)), Instant::now()));
+                            // A replay not started for a drop is one from a
+                            // save. Its retry dropping too, it has more
+                            // history behind it than fseventsd hands over:
+                            // replayed again it drops again, and live
+                            // changes queue behind it.
+                            if replaying && save_retry == Some(current) {
+                                save_replay_dropped = Some(e.flags);
+                            } else if replaying && retry_stream != Some(current) {
+                                save_dropped = true;
+                            }
                         }
                         continue;
                     }
@@ -1382,6 +1463,14 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             let live = g.as_mut().unwrap();
             live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
         }
+        // Watch from now and relist what changed since the save instead.
+        if let Some(flags) = save_replay_dropped
+            && relist_in(last_relist, Instant::now()).is_none()
+        {
+            shared.watch(fsevents::current_id());
+            relist_changed(shared, "events dropped replaying since the save", flags);
+            (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
+        }
         let replay = gap.filter(|(_, at)| at.elapsed() >= replay_delay(replays)).map(|(from, _)| from);
         if rebuild || (replay.is_some() && replays >= 3) && relist_due.is_none() {
             let why = match root_flags {
@@ -1402,11 +1491,20 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         } else if let Some(from) = replay {
             log(format!("FSEvents dropped events before we read them: replaying from {from}"));
             shared.watch(from);
+            retry_stream = Some(shared.streams.load(Ordering::Relaxed));
+            save_retry = retry_stream.filter(|_| std::mem::take(&mut save_dropped));
             // Ids past `from` arrive again from the replay: the watermark
             // mustn't run ahead of them on what was seen before the drop.
             seen_max = from;
             (gap, replays) = (None, replays + 1);
-        } else if had_events && gap.is_none() && pace.held.is_empty() && !shared.replaying.load(Ordering::Relaxed) {
+        } else if had_events
+            && gap.is_none()
+            && pace.held.is_empty()
+            && !shared.replaying.load(Ordering::Relaxed)
+            // inotify hears only home: the rest is in sync as of the last
+            // relist, so only a relist moves `synced_at` on Linux.
+            && cfg!(target_os = "macos")
+        {
             // Everything up to this batch is applied (a change's event can
             // trail it by the stream latency; relisting keeps a margin) —
             // except pending lazy changes, so cap at the oldest one's
@@ -1484,8 +1582,17 @@ fn relist_in(last: Option<Instant>, now: Instant) -> Option<Duration> {
 }
 
 /// Default data dir: `~/Library/Application Support/FSearch`.
+#[cfg(target_os = "macos")]
 pub fn default_dir(home: &str) -> PathBuf {
     Path::new(home).join("Library/Application Support/FSearch")
+}
+
+/// Default data dir: `$XDG_DATA_HOME/fsearch`, or `~/.local/share/fsearch`.
+#[cfg(target_os = "linux")]
+pub fn default_dir(home: &str) -> PathBuf {
+    // (The XDG spec ignores a relative path.)
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    data.unwrap_or_else(|| Path::new(home).join(".local/share")).join("fsearch")
 }
 
 #[cfg(test)]
@@ -1512,6 +1619,7 @@ mod tests {
     /// gated folders compare paths to it.
     #[test]
     fn home_with_trailing_slash() {
+        #[cfg(target_os = "macos")]
         assert_eq!(gated("/h/")[0], b"/h/Desktop");
         assert_eq!(follower("home", "/h//").home(), "/h");
     }
@@ -1636,7 +1744,7 @@ mod tests {
     }
 
     /// An owner over `idx`, for driving the apply loop without a stream
-    /// (nothing here calls `watch`).
+    /// (only a takeover on Linux calls `watch`).
     fn owner(d: &Path, idx: Index) -> (Arc<Shared>, Receiver<Vec<fsevents::Event>>) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (ctx, crx) = std::sync::mpsc::channel();
@@ -1711,6 +1819,49 @@ mod tests {
         let saved = Index::saved_event_id(&path).unwrap();
         let _ = std::fs::remove_dir_all(&d);
         assert!(saved < 200, "saved watermark {saved} is past the kernel drop at 200 whose relist is still pending");
+    }
+    /// A replay from the save that drops events is tried once more; when
+    /// that drops too, it has more history behind it than fseventsd hands
+    /// over: the stream restarts from now and what changed since the save is
+    /// relisted at once, not after more replays and minutes of changes going
+    /// unseen. (inotify never drops a replay: it has none to drop.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_save_replay_that_drops_twice_relists_at_once() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-replay-drop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Saved at the journal head, so the real retry stream has no history
+        // to replay, and replaying from there; with a `synced_at` far ahead,
+        // the relist finds nothing changed and lists nothing.
+        let saved = fsevents::current_id();
+        let (s, rx) = owner(&d, Index::build(vec![Listing::default()], saved, u32::MAX, b"/h"));
+        s.since.store(saved, Ordering::Relaxed);
+        s.replaying.store(true, Ordering::Relaxed);
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        let user_drop = |stream| fsevents::Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS | USER_DROPPED, id: saved + 1, stream };
+        let relisted = || s.live.read().unwrap().as_ref().unwrap().synced_at != u32::MAX;
+        let wait = |done: &dyn Fn() -> bool, within: Duration| {
+            let until = Instant::now() + within;
+            while !done() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            done()
+        };
+        // The first drop is retried from the save.
+        s.wake.send(vec![user_drop(0)]).unwrap();
+        assert!(wait(&|| s.streams.load(Ordering::Relaxed) == 1, REPLAY_QUIET * 3), "the save's replay wasn't retried");
+        assert_eq!(s.since.load(Ordering::Relaxed), saved, "the retry doesn't replay from the save");
+        assert!(!relisted(), "the first drop relisted instead of retrying");
+        // The retry drops too: sooner than another replay could start.
+        let head = fsevents::current_id();
+        s.wake.send(vec![user_drop(1)]).unwrap();
+        let done = wait(&|| relisted(), REPLAY_QUIET / 2);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(done, "a save replay that dropped twice waited to replay again instead of relisting");
+        assert_eq!(s.streams.load(Ordering::Relaxed), 2, "the stream still replays the history since the save");
+        assert!(s.since.load(Ordering::Relaxed) >= head, "the new stream starts before the journal head");
     }
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
@@ -1890,7 +2041,9 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("f.txt"), "x").unwrap();
         std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
-        let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
+        // On Linux taking over starts watching, which relists: with a
+        // `synced_at` far ahead, that finds nothing.
+        let (s, rx) = owner(&d, Index::build(above(&d), 100, u32::MAX, b"/h"));
         s.owner.store(false, Ordering::Relaxed);
         let looping = s.clone();
         std::thread::spawn(move || apply_loop(&looping, rx));

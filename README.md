@@ -1,6 +1,6 @@
 # FSearch
 
-Whole-disk file search for macOS: names in about 0.1 ms, typo-tolerant,
+Whole-disk file search for macOS and Linux: names in about 0.1 ms, typo-tolerant,
 plus indexed search inside files. A CLI with a small daemon, a Rust crate,
 or an MCP server for coding agents.
 
@@ -66,7 +66,8 @@ Text files up to 1 MB, and up to 10 MB inside git repos, minus what git
 ignores. It leaves out lockfiles, JSON of 100 KB and up, minified or
 bundled assets, linked git worktrees (their main checkout is indexed), and
 build-output folders outside repos. To leave out more, list folders in
-`~/Library/Application Support/FSearch/content-skip.txt`, one per line
+`content-skip.txt` in the data dir (`~/Library/Application Support/FSearch`,
+or `~/.local/share/fsearch` on Linux), one per line
 (`~` and `#` comments work). Names are always indexed, and a grep inside
 a file you name still reads it.
 
@@ -125,3 +126,23 @@ follow.
   disk; files edited since the last index sync are read directly.
 - The daemon runs with malloc's space-efficient mode, so it gives memory
   back when idle.
+
+## Linux
+
+- Crawls with `getdents64` and one `statx` per entry, crossing into the
+  local disk's own mounts only: not /proc, /sys, /dev, /run, network
+  shares, /mnt, /media, or unmounted btrfs subvolumes (snapshots). The
+  whole disk here, 3M entries, lists in about 1 s warm.
+- Follows changes with inotify, one watch per folder under home. Churn
+  folders (caches, `node_modules`, `CACHEDIR.TAG` folders) are watched at
+  their top and rescanned whole when that changes. Every process shares
+  `fs.inotify.max_user_watches`; when it runs out, `status` says so in
+  `watch_error`.
+- Only the process that owns the index watches home. It appends what it
+  hears to `fsearch-events` in the data dir, and every other process
+  sharing the index reads that instead, with one watch.
+- Nothing replays what changed while it was stopped, or outside home, so
+  a start rechecks every folder and file against the saved index (0.7 s
+  for 3M entries) and relists what differs.
+- No Full Disk Access to grant; `install --login` needs launchd, so it is
+  macOS only.

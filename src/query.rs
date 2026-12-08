@@ -992,6 +992,7 @@ fn other_form(s: &str) -> Option<String> {
 /// `s` in Unicode normalization form `form` (0: D, 2: C), by CoreFoundation,
 /// loaded on first use as in fsevents.rs (linking it costs every process
 /// ~1 ms at launch).
+#[cfg(target_os = "macos")]
 fn normalized(s: &str, form: isize) -> Option<String> {
     use std::ffi::{CStr, c_char, c_void};
     type Fns = (
@@ -1034,6 +1035,13 @@ fn normalized(s: &str, form: isize) -> Option<String> {
         let n = out.iter().position(|&b| b == 0)?;
         ok.then(|| String::from_utf8(out[..n].to_vec()).ok()).flatten()
     }
+}
+
+/// Linux has no CoreFoundation: names match in the form they were stored,
+/// which Linux leaves as written (nearly always composed).
+#[cfg(target_os = "linux")]
+fn normalized(_s: &str, _form: isize) -> Option<String> {
+    None
 }
 
 /// Split on spaces, keeping "double quoted" runs together.

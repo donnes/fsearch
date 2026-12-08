@@ -415,6 +415,78 @@ impl Live {
         out
     }
 
+    /// `changed_dirs`, plus the folders holding a file whose size or mtime
+    /// isn't the one the index has: a write in place changes only the
+    /// file's. One open per folder and one stat per file, in parallel,
+    /// under a read lock.
+    #[cfg(target_os = "linux")]
+    pub fn stale_dirs(&self, since: u32) -> Vec<Vec<u8>> {
+        use rayon::prelude::*;
+        let idx = &self.base;
+        let de = idx.dir_entries();
+        let mut out: Vec<Vec<u8>> = stat_pool().install(|| {
+            (0..idx.d)
+                .into_par_iter()
+                .with_min_len(256)
+                .filter(|&k| k == 0 || !self.is_dead(de.get(k)))
+                .map_init(
+                    || (Vec::new(), Vec::new()),
+                    |(path, name), k| {
+                        idx.path(de.get(k) as usize, path);
+                        (!walk::blocked(path) && self.base_dir_stale(k as u32, path, name, since)).then(|| path.clone())
+                    },
+                )
+                .flatten()
+                .collect()
+        });
+        let check = |p: &[u8]| !walk::blocked(p) && lstat(p).is_some_and(|o| o.mtime >= since);
+        out.extend(self.over.iter().filter(|(p, o)| o.kind & 3 == KIND_DIR && o.kind & FLAG_MOUNT == 0 && check(p)).map(|(p, _)| p.clone()));
+        let moved = |p: &[u8], o: &OEnt| lstat(p).is_none_or(|n| (n.kind & 3, n.size, n.mtime) != (o.kind & 3, o.size, o.mtime));
+        out.extend(
+            self.over
+                .iter()
+                .filter(|(p, o)| o.kind & 3 != KIND_DIR && moved(p, o))
+                .map(|(p, _)| p[..p.iter().rposition(|&b| b == b'/').unwrap_or(0).max(1)].to_vec()),
+        );
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Does base folder `k`, at `path`, need relisting: gone, changed since
+    /// `since`, or holding a file that changed (see `stale_dirs`)?
+    #[cfg(target_os = "linux")]
+    fn base_dir_stale(&self, k: u32, path: &[u8], name: &mut Vec<u8>, since: u32) -> bool {
+        let idx = &self.base;
+        let Ok(c) = std::ffi::CString::new(path) else { return false };
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 {
+            let gone = [libc::ENOENT, libc::ENOTDIR, libc::ELOOP];
+            return std::io::Error::last_os_error().raw_os_error().is_some_and(|e| gone.contains(&e));
+        }
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let mut stale = unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_mtime >= since as i64;
+        for c in idx.children(k) {
+            if stale {
+                break;
+            }
+            let kind = idx.kind(c) & 3;
+            if self.is_dead(c as u32) || kind == KIND_DIR {
+                continue;
+            }
+            name.clear();
+            name.extend_from_slice(&idx.name(c));
+            name.push(0);
+            let ok = unsafe { libc::fstatat(fd, name.as_ptr().cast(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0;
+            stale = !ok
+                || kind_of(st.st_mode) != kind
+                || enc_size(st.st_size as u64) != idx.size_raw(c)
+                || st.st_mtime.clamp(0, u32::MAX as i64) as u32 != idx.mtime(c);
+        }
+        unsafe { libc::close(fd) };
+        stale
+    }
+
     /// Everything alive, as listings for Index::build.
     pub fn to_listings(&self) -> Vec<Listing> {
         let mut by_parent: HashMap<&[u8], Vec<(&[u8], OEnt)>> = HashMap::new();
@@ -522,13 +594,16 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let kind = match st.st_mode & libc::S_IFMT {
+    Some(OEnt::new(path, kind_of(st.st_mode), st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+}
+
+fn kind_of(mode: libc::mode_t) -> u8 {
+    match mode & libc::S_IFMT {
         libc::S_IFREG => walk::KIND_FILE,
         libc::S_IFDIR => KIND_DIR,
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
-    };
-    Some(OEnt::new(path, kind, st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
+    }
 }
 
 #[cfg(test)]
@@ -585,6 +660,31 @@ mod tests {
         assert_eq!(live.trees.iter().map(rel).collect::<Vec<_>>(), ["/sub", "/swap"]);
     }
 
+    /// With no history to replay, a file written in place leaves its
+    /// folder's mtime as it was: the recheck finds the folder by the file's
+    /// size, and a folder gone or replaced by a file all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_dirs_finds_writes_in_place() {
+        let d = std::env::temp_dir().join(format!("fsearch-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        for f in ["kept/f", "edited/f", "gone/f"] {
+            std::fs::create_dir_all(d.join(f).parent().unwrap()).unwrap();
+            std::fs::write(d.join(f), "hello").unwrap();
+        }
+        let d = d.canonicalize().unwrap();
+        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let live = Live::new(base_for(&root));
+        // (Folders changed since then are relisted by their own mtime.)
+        let after = u32::MAX;
+        assert!(live.stale_dirs(after).is_empty());
+        std::fs::write(d.join("edited/f"), "hello, world").unwrap();
+        std::fs::remove_dir_all(d.join("gone")).unwrap();
+        let stale = live.stale_dirs(after);
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(stale, [join(&root, b"edited"), join(&root, b"gone")]);
+    }
+
     /// A recursive event on a mount point (/dev here) doesn't crawl the
     /// mounted volume: it is an entry flagged as a scan flags it.
     #[test]
@@ -592,6 +692,7 @@ mod tests {
         let live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));
         let f = live.fetch(b"/dev", true);
         assert!(f.scans.is_empty() && f.attrs.is_some_and(|a| a.kind & FLAG_MOUNT != 0));
+        #[cfg(target_os = "macos")]
         assert!(!walk::is_mount(b"/usr/bin") && !walk::is_mount(b"/Users") && walk::is_mount(b"/System/Volumes/Data"));
     }
 }

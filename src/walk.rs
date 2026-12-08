@@ -1,17 +1,26 @@
-//! Parallel whole-disk enumeration with getattrlistbulk(2).
-//!
-//! One syscall returns hundreds of entries with name, type, size, mtime and
-//! flags already attached, so there is no per-file stat. Directories fan out
-//! over a rayon pool; mount points are not crossed, firmlinks are (that is
-//! how /Users etc. on the data volume appear under / exactly once).
+//! Parallel whole-disk enumeration. Directories fan out over a rayon pool;
+//! each is listed by the platform's sibling module (`macos`, `linux`),
+//! which also decides which mount points are crossed.
 
 use rayon::Scope;
-use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::subdirs;
+#[cfg(target_os = "macos")]
+use macos as platform;
+pub use platform::is_mount;
+use platform::{entry_count, list_fd};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -24,12 +33,23 @@ pub static SKIP: std::sync::OnceLock<Vec<Vec<u8>>> = std::sync::OnceLock::new();
 /// Churn folders whose contents are indexed like everything else, but
 /// whose changes batch until quiet (see `LazyDirs` and engine's `Lazy`).
 /// `~` is the user's home.
+#[cfg(target_os = "macos")]
 #[rustfmt::skip]
 const LAZY_PREFIXES: &[&str] = &[
     "~/.cache", "~/Library/Caches", "~/Library/Logs", "~/.Trash", "~/.npm",
     "~/.cargo/registry", "~/.gradle/caches",
     "~/Library/Developer/Xcode/DerivedData", "~/Library/Developer/CoreSimulator",
     "/private/var", "/private/tmp", "/Library/Caches",
+];
+
+/// Their Linux counterparts: XDG's cache, state and Trash folders, and the
+/// system's /var and /tmp.
+#[cfg(target_os = "linux")]
+#[rustfmt::skip]
+const LAZY_PREFIXES: &[&str] = &[
+    "~/.cache", "~/.local/state", "~/.local/share/Trash", "~/.npm",
+    "~/.cargo/registry", "~/.gradle/caches",
+    "/var", "/tmp",
 ];
 
 /// Folder names lazy wherever they appear. (.git is deliberately not one:
@@ -121,6 +141,14 @@ impl LazyDirs {
             std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(&tag)).is_ok_and(|m| m.is_file())
         });
         self.kept.store(set.len(), Ordering::Relaxed);
+    }
+
+    /// Does everything under `dir` belong to `dir`'s own unit (a
+    /// node_modules, a CACHEDIR.TAG folder, a folder right in a lazy
+    /// prefix)?
+    #[cfg(target_os = "linux")]
+    pub(crate) fn seals(&self, dir: &[u8]) -> bool {
+        self.unit(dir) == Some(dir.len()) && self.unit(&crate::live::join(dir, b"x")) == Some(dir.len())
     }
 
     /// The unit a lazy path's changes batch under, as its length within
@@ -219,10 +247,6 @@ fn learn_cachedir(path: Option<&[u8]>, l: &Listing) {
     }
 }
 
-const ATTR_CMN_ERROR: u32 = 0x2000_0000;
-const DIR_MNTSTATUS_TRIGGER: u32 = 0x2;
-const SF_FIRMLINK: u32 = 0x0080_0000;
-
 pub const KIND_FILE: u8 = 0;
 pub const KIND_DIR: u8 = 1;
 pub const KIND_LINK: u8 = 2;
@@ -261,10 +285,6 @@ struct Ctx {
     out: Vec<Mutex<Vec<Listing>>>,
     /// The whole-disk crawl: counts LISTED, yields to searches.
     disk: bool,
-}
-
-thread_local! {
-    static BUF: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 256 * 1024]);
 }
 
 /// Scan `root` recursively. Listing id 0 is `root` itself.
@@ -344,9 +364,9 @@ pub fn list_one(path: &[u8]) -> Option<Listing> {
 
 // O_NOFOLLOW only checks the last component of a full path; O_NOFOLLOW_ANY
 // refuses a link anywhere in it. It needs macOS 11, so Apple Silicon only.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(crate) const NOFOLLOW: i32 = libc::O_NOFOLLOW_ANY;
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 pub(crate) const NOFOLLOW: i32 = libc::O_NOFOLLOW;
 
 const OPEN_DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | NOFOLLOW | libc::O_CLOEXEC;
@@ -423,42 +443,12 @@ fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ct
     }
 }
 
-/// Entries in the directory `name` (in `dir`) resolves to.
-fn entry_count(dir: i32, name: &CString) -> Option<u32> {
-    let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
-    al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    al.dirattr = libc::ATTR_DIR_ENTRYCOUNT;
-    let mut b = [0u32; 2];
-    let r = unsafe { libc::getattrlistat(dir, name.as_ptr(), (&raw mut al).cast(), b.as_mut_ptr().cast(), 8, libc::FSOPT_NOFOLLOW as _) };
-    (r == 0).then_some(b[1])
-}
-
-/// Is the folder at `path` a mount point, as a listing of its parent flags
-/// one (FLAG_MOUNT)?
-pub fn is_mount(path: &[u8]) -> bool {
-    let Ok(c) = CString::new(path) else { return false };
-    let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
-    al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    al.dirattr = libc::ATTR_DIR_MOUNTSTATUS;
-    let mut b = [0u32; 2];
-    let r = unsafe { libc::getattrlist(c.as_ptr(), (&raw mut al).cast(), b.as_mut_ptr().cast(), 8, libc::FSOPT_NOFOLLOW as _) };
-    r == 0 && b[1] & (libc::DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0
-}
-
 fn push(l: Listing, ctx: &Ctx) {
     if ctx.disk {
         LISTED.fetch_add(l.ents.len(), Ordering::Relaxed);
     }
     let slot = rayon::current_thread_index().unwrap_or(ctx.out.len() - 1);
     ctx.out[slot].lock().unwrap().push(l);
-}
-
-fn rd32(b: &[u8], at: usize) -> u32 {
-    u32::from_ne_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-fn rd64(b: &[u8], at: usize) -> u64 {
-    u64::from_ne_bytes(b[at..at + 8].try_into().unwrap())
 }
 
 /// Returns false if the directory could not be opened.
@@ -471,104 +461,6 @@ fn list_into(path: &[u8], l: &mut Listing) -> bool {
     list_fd(fd, l);
     unsafe { libc::close(fd) };
     true
-}
-
-fn list_fd(fd: i32, l: &mut Listing) {
-    let mut al: libc::attrlist = unsafe { std::mem::zeroed() };
-    al.bitmapcount = libc::ATTR_BIT_MAP_COUNT;
-    al.commonattr =
-        libc::ATTR_CMN_RETURNED_ATTRS | libc::ATTR_CMN_NAME | ATTR_CMN_ERROR | libc::ATTR_CMN_OBJTYPE | libc::ATTR_CMN_MODTIME | libc::ATTR_CMN_FLAGS;
-    al.dirattr = libc::ATTR_DIR_ENTRYCOUNT | libc::ATTR_DIR_MOUNTSTATUS;
-    al.fileattr = libc::ATTR_FILE_DATALENGTH;
-    BUF.with_borrow_mut(|buf| {
-        loop {
-            let n = unsafe { libc::getattrlistbulk(fd, &mut al as *mut _ as *mut libc::c_void, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-            if n <= 0 {
-                break;
-            }
-            // Size the listing exactly: 8M entries' worth of growth slack
-            // would be ~150 MB at the scan's peak.
-            let (mut p, mut bytes) = (0usize, 0usize);
-            for _ in 0..n {
-                let (b, common) = (&buf[p..], rd32(buf, p + 4));
-                if common & libc::ATTR_CMN_NAME != 0 {
-                    let f = if common & ATTR_CMN_ERROR != 0 { 28 } else { 24 };
-                    bytes += (rd32(b, f + 4) as usize).saturating_sub(1);
-                }
-                p += rd32(b, 0) as usize;
-            }
-            l.ents.reserve_exact(n as usize);
-            l.names.reserve_exact(bytes);
-            let mut p = 0usize;
-            for _ in 0..n {
-                let len = rd32(buf, p) as usize;
-                parse_entry(&buf[p..p + len], l);
-                p += len;
-            }
-        }
-    });
-}
-
-fn parse_entry(b: &[u8], l: &mut Listing) {
-    let common = rd32(b, 4);
-    let dirattr = rd32(b, 12);
-    let fileattr = rd32(b, 16);
-    let mut f = 24;
-    if common & ATTR_CMN_ERROR != 0 {
-        f += 4;
-    }
-    if common & libc::ATTR_CMN_NAME == 0 {
-        return;
-    }
-    let off = rd32(b, f) as i32 as isize;
-    let nlen = rd32(b, f + 4) as usize;
-    let start = (f as isize + off) as usize;
-    let name = &b[start..start + nlen.saturating_sub(1)];
-    f += 8;
-    let mut kind = KIND_OTHER;
-    if common & libc::ATTR_CMN_OBJTYPE != 0 {
-        kind = match rd32(b, f) {
-            1 => KIND_FILE,
-            2 => KIND_DIR,
-            5 => KIND_LINK,
-            _ => KIND_OTHER,
-        };
-        f += 4;
-    }
-    let mut mtime = 0u32;
-    if common & libc::ATTR_CMN_MODTIME != 0 {
-        mtime = (rd64(b, f) as i64).clamp(0, u32::MAX as i64) as u32;
-        f += 16;
-    }
-    let mut flags = 0;
-    if common & libc::ATTR_CMN_FLAGS != 0 {
-        flags = rd32(b, f);
-        if flags & libc::UF_HIDDEN != 0 {
-            kind |= FLAG_HIDDEN;
-        }
-        f += 4;
-    }
-    if dirattr & libc::ATTR_DIR_ENTRYCOUNT != 0 {
-        if rd32(b, f) == 0 && flags & SF_FIRMLINK == 0 {
-            kind |= MAYBE_EMPTY;
-        }
-        f += 4;
-    }
-    if dirattr & libc::ATTR_DIR_MOUNTSTATUS != 0 {
-        if rd32(b, f) & (libc::DIR_MNTSTATUS_MNTPOINT | DIR_MNTSTATUS_TRIGGER) != 0 {
-            kind |= FLAG_MOUNT;
-        }
-        f += 4;
-    }
-    let mut size = 0u64;
-    if fileattr & libc::ATTR_FILE_DATALENGTH != 0 {
-        size = rd64(b, f);
-    }
-    if name.is_empty() || name.len() > u16::MAX as usize {
-        return;
-    }
-    l.ents.push(RawEnt { name_off: l.names.len() as u32, name_len: name.len() as u16, kind, size, mtime, child: NONE });
-    l.names.extend_from_slice(name);
 }
 
 #[cfg(test)]
@@ -585,8 +477,11 @@ mod tests {
         fn unit<'a>(s: &LazyDirs, p: &'a [u8]) -> Option<&'a [u8]> {
             s.unit(p).map(|n| &p[..n])
         }
-        assert_eq!(unit(&s, b"/private/var/folders/zz/x"), Some(&b"/private/var/folders"[..]));
-        assert_eq!(unit(&s, b"/private/var"), Some(&b"/private/var"[..]));
+        // The system's churn folder.
+        let var: &[u8] = if cfg!(target_os = "macos") { b"/private/var" } else { b"/var" };
+        let at = |p: &str| [var, p.as_bytes()].concat();
+        assert_eq!(unit(&s, &at("/folders/zz/x")), Some(&at("/folders")[..]));
+        assert_eq!(unit(&s, var), Some(var));
         assert_eq!(unit(&s, b"/home/u/.cache/foo/deep"), Some(&b"/home/u/.cache/foo"[..]));
         assert_eq!(unit(&s, b"/a/b/node_modules/c/d"), Some(&b"/a/b/node_modules"[..]));
         assert_eq!(unit(&s, b"/a/b/node_modules"), Some(&b"/a/b/node_modules"[..]));
@@ -595,7 +490,7 @@ mod tests {
         assert_eq!(unit(&s, b"/a/b/.git/x"), None);
         assert!(unit(&s, b"/usr/lib").is_none() && unit(&s, b"/home/u/Documents/x").is_none());
         // A name inside a lazy prefix: the prefix unit (topmost) wins.
-        assert_eq!(unit(&s, b"/private/var/x/node_modules/y"), Some(&b"/private/var/x"[..]));
+        assert_eq!(unit(&s, &at("/x/node_modules/y")), Some(&at("/x")[..]));
         // A name nested in a name: the outer one is the unit.
         assert_eq!(unit(&s, b"/a/node_modules/x/node_modules/y"), Some(&b"/a/node_modules"[..]));
         // A learned CACHEDIR dir, and the topmost one of two.

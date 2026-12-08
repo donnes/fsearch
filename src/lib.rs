@@ -1,15 +1,21 @@
-//! Whole-disk file search for macOS: a fuzzy name index over every entry on
-//! disk, kept live from FSEvents, plus a trigram content index for text
-//! files. `Engine` runs it all in-process; the `fsearch` binary wraps one in
+//! Whole-disk file search for macOS and Linux: a fuzzy name index over
+//! every entry on disk, kept live from FSEvents (inotify on Linux), plus a
+//! trigram content index for text files. `Engine` runs it all in-process; the `fsearch` binary wraps one in
 //! a daemon with a JSON-lines socket.
 
 pub mod alloc;
 pub mod content;
 mod engine;
+#[cfg(target_os = "macos")]
 mod fsevents;
 pub mod index;
+#[cfg(target_os = "linux")]
+mod inotify;
+#[cfg(target_os = "linux")]
+use inotify as fsevents;
 pub mod live;
 pub mod query;
+pub mod sys;
 pub mod walk;
 
 pub use content::{Case, FileMatches, Grep, GrepResult, Hit};

@@ -3132,7 +3132,7 @@ fn helpers() -> &'static Helpers {
             let spawned = std::thread::Builder::new().name(format!("fsearch-help-{i}")).spawn(move || {
                 // Someone is waiting: keep off the slow cores and out of the
                 // throttled IO tiers, and never download iCloud placeholders.
-                unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0) };
+                crate::sys::set_qos(crate::sys::Qos::UserInitiated);
                 crate::no_materialize();
                 let mut seen = 0;
                 loop {
@@ -3499,6 +3499,7 @@ const OPENING: usize = 4;
 /// mini (4 performance, 6 efficiency) ran all-matches greps 1.4-1.6x slower
 /// with the two extra threads (on efficiency cores, and the gate's waiting
 /// spins on performance ones); the M6 (2 + 4 above its 6) gains 0.85x.
+#[cfg(target_os = "macos")]
 fn readers_more() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -3515,6 +3516,13 @@ fn readers_more() -> usize {
         };
         fast.clamp(READERS, READERS_MORE)
     })
+}
+
+/// READERS_MORE, but no more than the cores: Linux doesn't say which are
+/// efficiency cores.
+#[cfg(target_os = "linux")]
+fn readers_more() -> usize {
+    std::thread::available_parallelism().map_or(READERS, |n| n.get()).clamp(READERS, READERS_MORE)
 }
 /// Index searches reading candidates now (see READERS).
 static READING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3536,6 +3544,7 @@ const SCAN_RUN: usize = 64;
 
 /// Run `f` with this thread never downloading iCloud placeholders (as the
 /// helper threads), then restore its policy.
+#[cfg(target_os = "macos")]
 fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
     unsafe extern "C" {
         fn getiopolicy_np(iotype: i32, scope: i32) -> i32;
@@ -3549,6 +3558,11 @@ fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
         unsafe { setiopolicy_np(3, 1, prior) };
     }
     r
+}
+
+#[cfg(target_os = "linux")]
+fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 pub struct FileMatches {
@@ -3959,6 +3973,9 @@ fn find_folded(hay: &[u8], from: usize, needle: &[u8], pair: (usize, usize)) -> 
     let k = needle.len();
     let last = hay.len().checked_sub(k)?;
     let at = |c: usize| hay[c..c + k].iter().zip(needle).all(|(&x, &y)| fold(x) == y);
+    #[cfg(not(target_arch = "aarch64"))]
+    let (i, _) = (from, pair);
+    #[cfg(target_arch = "aarch64")]
     let mut i = from;
     #[cfg(target_arch = "aarch64")]
     // Safety: every load reads 16 bytes at i + pair.1 at most, and the loop
@@ -4736,8 +4753,15 @@ fn open_ahead(path: &[u8]) -> Option<std::fs::File> {
 fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
     use std::os::unix::io::AsRawFd;
     let (f, len) = open_sized(path)?;
-    let ra = libc::radvisory { ra_offset: 0, ra_count: len.min(MAX_REPO_FILE + 1) as libc::c_int };
-    unsafe { libc::fcntl(f.as_raw_fd(), libc::F_RDADVISE, &ra) };
+    #[cfg(target_os = "macos")]
+    {
+        let ra = libc::radvisory { ra_offset: 0, ra_count: len.min(MAX_REPO_FILE + 1) as libc::c_int };
+        unsafe { libc::fcntl(f.as_raw_fd(), libc::F_RDADVISE, &ra) };
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::posix_fadvise(f.as_raw_fd(), 0, len.min(MAX_REPO_FILE + 1) as libc::off_t, libc::POSIX_FADV_WILLNEED)
+    };
     Some((f, len))
 }
 

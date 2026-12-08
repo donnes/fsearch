@@ -315,10 +315,19 @@ fn mb(b: u64) -> f64 {
 }
 
 /// (phys_footprint, lifetime max) of this process.
+#[cfg(target_os = "macos")]
 fn footprint() -> (u64, u64) {
     let mut ri: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     unsafe { libc::proc_pid_rusage(libc::getpid(), libc::RUSAGE_INFO_V4, (&raw mut ri).cast()) };
     (ri.ri_phys_footprint, ri.ri_lifetime_max_phys_footprint)
+}
+
+/// (resident, peak resident) of this process: Linux's nearest to a footprint.
+#[cfg(target_os = "linux")]
+fn footprint() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let kb = |key: &str| status.lines().find_map(|l| l.strip_prefix(key)?.trim().strip_suffix(" kB")?.parse::<u64>().ok()).unwrap_or(0) * 1024;
+    (kb("VmRSS:"), kb("VmHWM:"))
 }
 
 fn lifetime_peak() -> u64 {
