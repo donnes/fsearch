@@ -9,7 +9,6 @@ use crate::live::{Applied, Live};
 use crate::query::{Query, Searcher};
 use crate::walk::{self, KIND_DIR, Listing, NONE, RawEnt};
 use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -29,11 +28,11 @@ const COMPACT_HARD: usize = 350_000;
 const COMPACT_QUIET: Duration = Duration::from_secs(30);
 const COMPACT_EVERY: Duration = Duration::from_secs(12 * 3600);
 fn scan_threads() -> usize {
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     {
         std::thread::available_parallelism().map(|n| n.get().clamp(8, 24)).unwrap_or(8)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
         8
     }
@@ -160,8 +159,14 @@ struct Shared {
     on_change: RwLock<Vec<Box<dyn Fn(&[(&[u8], bool)]) + Send + Sync>>>,
 }
 
+#[cfg(unix)]
 fn try_lock(f: &std::fs::File) -> bool {
     unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(f), libc::LOCK_EX | libc::LOCK_NB) == 0 }
+}
+
+#[cfg(windows)]
+fn try_lock(f: &std::fs::File) -> bool {
+    f.try_lock().is_ok()
 }
 
 fn log(msg: impl AsRef<str>) {
@@ -179,8 +184,10 @@ pub fn no_materialize() {
     unsafe { setiopolicy_np(3, 1, 1) };
 }
 
-/// Linux has no dataless files to materialize.
-#[cfg(target_os = "linux")]
+/// Linux has no dataless files to materialize. Windows has cloud files, but
+/// no switch to keep a thread from downloading them: content reads skip
+/// them instead (`content::open_regular`).
+#[cfg(not(target_os = "macos"))]
 pub fn no_materialize() {}
 
 /// Searches run here, at user-interactive QoS: an app's background executor
@@ -269,18 +276,22 @@ impl Engine {
         if opts.home.len() > 1 && opts.home.ends_with('/') {
             opts.home = opts.home.trim_end_matches('/').to_string();
         }
+        // The index spells home as it spells every path.
+        #[cfg(windows)]
+        {
+            opts.home = String::from_utf8_lossy(&crate::sys::index_path(Path::new(&opts.home))).into_owned();
+        }
         // Home is what inotify watches, by its real path, as the index has it.
-        #[cfg(target_os = "linux")]
-        let _ = fsevents::ROOTS.set(vec![
-            Path::new(&opts.home).canonicalize().map_or_else(|_| opts.home.clone().into_bytes(), |p| p.into_os_string().into_encoded_bytes()),
-        ]);
+        #[cfg(not(target_os = "macos"))]
+        let _ = fsevents::ROOTS
+            .set(vec![Path::new(&opts.home).canonicalize().map_or_else(|_| opts.home.clone().into_bytes(), |p| crate::sys::index_path(&p))]);
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
         let lock = std::fs::File::create(opts.dir.join("daemon.lock")).map_err(|e| e.to_string())?;
         let owner = try_lock(&lock);
         let skip: Vec<Vec<u8>> = match opts.skip {
             // ("/a/" is /a; an empty entry would block everything.)
-            Some(v) => v.iter().map(|p| crate::live::normalize(p.as_os_str().as_bytes())).filter(|p| !p.is_empty()).collect(),
+            Some(v) => v.iter().map(|p| crate::live::normalize(&crate::sys::index_path(p))).filter(|p| !p.is_empty()).collect(),
             None if has_full_disk_access() && std::env::var_os("FSEARCH_RESTRICT").is_none() => Vec::new(),
             None => {
                 log("no Full Disk Access: skipping consent-gated folders (grant it to fsearch to index everything)");
@@ -292,7 +303,7 @@ impl Engine {
         }
         // As FSEvents reports it: real (a temp dir's /var is /private/var).
         let real = opts.dir.canonicalize().unwrap_or_else(|_| opts.dir.clone());
-        let ours = real.as_os_str().as_bytes().to_vec();
+        let ours = crate::sys::index_path(&real);
         // The churn folders are indexed but applied lazily (FSEARCH_NO_LAZY
         // turns that off).
         let lazy_dirs = walk::LazyDirs::build(opts.home.as_bytes(), std::env::var_os("FSEARCH_NO_LAZY").is_some_and(|v| v == "1"));
@@ -449,7 +460,7 @@ impl Engine {
                             (live.base.kind(i), live.base.size_of(i), live.base.mtime(i))
                         }
                     };
-                    Found { path: PathBuf::from(std::ffi::OsStr::from_bytes(&p)), kind, size, mtime, score: h.score }
+                    Found { path: crate::sys::os_path(&p).into_owned(), kind, size, mtime, score: h.score }
                 })
                 .collect()
         })?;
@@ -517,7 +528,7 @@ impl Engine {
             owner: self.s.owner(),
             #[cfg(target_os = "macos")]
             watch_error: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(not(target_os = "macos"))]
             watch_error: fsevents::error(),
         }
     }
@@ -723,7 +734,7 @@ fn rescan_unskipped(shared: &Shared) {
         if walk::blocked(&path) {
             continue;
         }
-        let readable = std::fs::read_dir(std::ffi::OsStr::from_bytes(&path)).map_or_else(|e| e.raw_os_error() != Some(libc::EPERM), |_| true);
+        let readable = std::fs::read_dir(crate::sys::os_path(&path)).map_or_else(|e| !walk::denied(&e), |_| true);
         if readable {
             now.push(fsevents::Event { path, flags: MUST_SCAN_SUBDIRS, id: 0, stream: 0 });
         } else {
@@ -807,8 +818,8 @@ pub fn gated(home: &str) -> Vec<Vec<u8>> {
     GATED_IN_HOME.iter().map(|d| format!("{home}/{d}").into_bytes()).chain([b"/Volumes".to_vec()]).collect()
 }
 
-/// Linux guards no folder with a consent prompt.
-#[cfg(target_os = "linux")]
+/// Linux and Windows guard no folder with a consent prompt.
+#[cfg(not(target_os = "macos"))]
 pub fn gated(_home: &str) -> Vec<Vec<u8>> {
     Vec::new()
 }
@@ -820,8 +831,9 @@ pub fn has_full_disk_access() -> bool {
     std::fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
 }
 
-/// Linux has no Full Disk Access: what the user may read is what we read.
-#[cfg(target_os = "linux")]
+/// Linux and Windows have no Full Disk Access: what the user may read is
+/// what we read.
+#[cfg(not(target_os = "macos"))]
 pub fn has_full_disk_access() -> bool {
     true
 }
@@ -1030,6 +1042,12 @@ fn release_memory() {
     };
 }
 
+#[cfg(windows)]
+fn release_memory() {
+    use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+    unsafe { HeapCompact(GetProcessHeap(), 0) };
+}
+
 fn compact(shared: &Shared) {
     let t = Instant::now();
     let (ls, eid, synced) = {
@@ -1073,7 +1091,7 @@ fn relist_changed(shared: &Shared, why: &str, flags: u32) {
         // A write in place changes a file's size and date but not its
         // folder's, and with no history to say which files it touched,
         // every file is checked.
-        #[cfg(target_os = "linux")]
+        #[cfg(not(target_os = "macos"))]
         let dirs = live.stale_dirs(from);
         (from, dirs)
     };
@@ -1612,6 +1630,13 @@ pub fn default_dir(home: &str) -> PathBuf {
     data.unwrap_or_else(|| Path::new(home).join(".local/share")).join("fsearch")
 }
 
+/// Default data dir: `%LOCALAPPDATA%\fsearch`.
+#[cfg(windows)]
+pub fn default_dir(home: &str) -> PathBuf {
+    let data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).filter(|p| p.is_absolute());
+    data.unwrap_or_else(|| Path::new(home).join(r"AppData\Local")).join("fsearch")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1782,7 +1807,7 @@ mod tests {
             stream: Mutex::new(None),
             streams: Default::default(),
             since: AtomicU64::new(0),
-            ours: d.as_os_str().as_bytes().to_vec(),
+            ours: crate::sys::index_path(d),
             replaying: AtomicBool::new(false),
             content_seen: Mutex::new(None),
             early: Mutex::new(Vec::new()),
@@ -1883,7 +1908,8 @@ mod tests {
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
     fn above(path: &Path) -> Vec<Listing> {
-        let comps: Vec<&[u8]> = path.as_os_str().as_bytes().split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
+        let path = crate::sys::index_path(path);
+        let comps: Vec<&[u8]> = path.split(|&b| b == b'/').filter(|c| !c.is_empty()).collect();
         let dir = |i: usize, c: &[u8]| {
             let e = RawEnt { name_off: 0, name_len: c.len() as u16, kind: KIND_DIR, size: 0, mtime: 0, child: i as u32 + 1 };
             Listing { id: i as u32, names: c.to_vec(), ents: vec![e] }
@@ -1904,10 +1930,10 @@ mod tests {
         let folder = d.join("node_modules");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("f.txt"), "x").unwrap();
-        std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
+        std::fs::write(d.join(SKIPPED), [crate::sys::index_path(&folder).as_slice(), b"\n"].concat()).unwrap();
         // (Per-process, like the engine tests' own: the same config.)
         let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
-        assert!(walk::LAZY.get().is_some_and(|l| l.unit(folder.as_os_str().as_bytes()).is_some()));
+        assert!(walk::LAZY.get().is_some_and(|l| l.unit(crate::sys::index_path(&folder).as_slice()).is_some()));
         let (s, rx) = owner(&d, Index::build(above(&d), 100, 0, b"/h"));
         rescan_unskipped(&s);
         let looping = s.clone();
@@ -1919,8 +1945,8 @@ mod tests {
         }
         let saved = Index::load(&path).expect("saved");
         let _ = std::fs::remove_dir_all(&d);
-        assert!(saved.lookup(folder.as_os_str().as_bytes()).is_some(), "saved without the folder it was asked for after restoring");
-        assert!(saved.lookup(folder.join("f.txt").as_os_str().as_bytes()).is_some(), "saved without the files in it");
+        assert!(saved.lookup(crate::sys::index_path(&folder).as_slice()).is_some(), "saved without the folder it was asked for after restoring");
+        assert!(saved.lookup(crate::sys::index_path(&folder.join("f.txt")).as_slice()).is_some(), "saved without the files in it");
     }
 
     /// Yesterday's changes replayed into a lazy unit, the replay done, a
@@ -1934,14 +1960,14 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let _ = walk::LAZY.set(walk::LazyDirs::build(b"/h", false));
         let (event, history_done) = (d.join("node_modules/pkg"), b"/".to_vec());
-        assert!(walk::LAZY.get().is_some_and(|l| l.unit(event.as_os_str().as_bytes()).is_some()));
+        assert!(walk::LAZY.get().is_some_and(|l| l.unit(crate::sys::index_path(&event).as_slice()).is_some()));
         let yesterday = crate::query::now_secs() - 86_400;
         let (s, rx) = owner(&d, Index::build(above(&d), 100, yesterday, b"/h"));
         s.replaying.store(true, Ordering::Relaxed);
         s.save_requested.store(true, Ordering::Relaxed);
         s.wake
             .send(vec![
-                fsevents::Event { path: event.as_os_str().as_bytes().to_vec(), flags: 0, id: 150, stream: 0 },
+                fsevents::Event { path: crate::sys::index_path(&event), flags: 0, id: 150, stream: 0 },
                 fsevents::Event { path: history_done, flags: HISTORY_DONE, id: 151, stream: 0 },
             ])
             .unwrap();
@@ -2057,7 +2083,7 @@ mod tests {
         let folder = d.join("restored");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("f.txt"), "x").unwrap();
-        std::fs::write(d.join(SKIPPED), [folder.as_os_str().as_bytes(), b"\n"].concat()).unwrap();
+        std::fs::write(d.join(SKIPPED), [crate::sys::index_path(&folder).as_slice(), b"\n"].concat()).unwrap();
         // On Linux taking over starts watching, which relists: with a
         // `synced_at` far ahead, that finds nothing.
         let (s, rx) = owner(&d, Index::build(above(&d), 100, u32::MAX, b"/h"));
@@ -2065,7 +2091,7 @@ mod tests {
         let looping = s.clone();
         std::thread::spawn(move || apply_loop(&looping, rx));
         // The old owner wrote under the data dir: the follower checks for it at once.
-        let wrote = fsevents::Event { path: d.join("index.bin").as_os_str().as_bytes().to_vec(), flags: 0, id: 101, stream: 0 };
+        let wrote = fsevents::Event { path: crate::sys::index_path(&d.join("index.bin")), flags: 0, id: 101, stream: 0 };
         s.wake.send(vec![wrote]).unwrap();
         let path = d.join("index.bin");
         let until = Instant::now() + Duration::from_secs(10);
@@ -2075,6 +2101,6 @@ mod tests {
         let saved = Index::load(&path).expect("saved");
         let _ = std::fs::remove_dir_all(&d);
         assert!(s.owner.load(Ordering::Relaxed));
-        assert!(saved.lookup(folder.join("f.txt").as_os_str().as_bytes()).is_some(), "saved before the restoration was applied");
+        assert!(saved.lookup(crate::sys::index_path(&folder.join("f.txt")).as_slice()).is_some(), "saved before the restoration was applied");
     }
 }

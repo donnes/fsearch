@@ -419,7 +419,7 @@ impl Live {
     /// isn't the one the index has: a write in place changes only the
     /// file's. One open per folder and one stat per file, in parallel,
     /// under a read lock.
-    #[cfg(target_os = "linux")]
+    #[cfg(not(target_os = "macos"))]
     pub fn stale_dirs(&self, since: u32) -> Vec<Vec<u8>> {
         use rayon::prelude::*;
         let idx = &self.base;
@@ -485,6 +485,22 @@ impl Live {
         }
         unsafe { libc::close(fd) };
         stale
+    }
+
+    /// `base_dir_stale` on Windows, where one listing of the folder gives
+    /// every file's size and date.
+    #[cfg(windows)]
+    fn base_dir_stale(&self, k: u32, path: &[u8], _name: &mut Vec<u8>, since: u32) -> bool {
+        let idx = &self.base;
+        let Some(here) = lstat(path) else { return true };
+        if here.kind & 3 != KIND_DIR || here.mtime >= since {
+            return true;
+        }
+        let Some(l) = walk::list_one(path) else { return false };
+        let now: HashMap<&[u8], &RawEnt> = l.ents.iter().map(|e| (&l.names[e.name_off as usize..][..e.name_len as usize], e)).collect();
+        idx.children(k).filter(|&c| !self.is_dead(c as u32) && idx.kind(c) & 3 != KIND_DIR).any(|c| {
+            now.get(&idx.name(c)[..]).is_none_or(|e| (e.kind & 3, enc_size(e.size), e.mtime) != (idx.kind(c) & 3, idx.size_raw(c), idx.mtime(c)))
+        })
     }
 
     /// Everything alive, as listings for Index::build.
@@ -588,6 +604,7 @@ fn subtree_bounds(path: &[u8]) -> (Vec<u8>, Vec<u8>) {
     (lo, hi)
 }
 
+#[cfg(unix)]
 pub fn lstat(path: &[u8]) -> Option<OEnt> {
     let c = std::ffi::CString::new(path).ok()?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -597,6 +614,7 @@ pub fn lstat(path: &[u8]) -> Option<OEnt> {
     Some(OEnt::new(path, kind_of(st.st_mode), st.st_size as u64, st.st_mtime.clamp(0, u32::MAX as i64) as u32))
 }
 
+#[cfg(unix)]
 fn kind_of(mode: libc::mode_t) -> u8 {
     match mode & libc::S_IFMT {
         libc::S_IFREG => walk::KIND_FILE,
@@ -604,6 +622,25 @@ fn kind_of(mode: libc::mode_t) -> u8 {
         libc::S_IFLNK => walk::KIND_LINK,
         _ => walk::KIND_OTHER,
     }
+}
+
+/// The root, which holds the drives, has no date of its own.
+#[cfg(windows)]
+pub fn lstat(path: &[u8]) -> Option<OEnt> {
+    if path == b"/" {
+        return Some(OEnt::new(path, KIND_DIR, 0, 0));
+    }
+    let m = std::fs::symlink_metadata(crate::sys::os_path(path)).ok()?;
+    let t = m.file_type();
+    let kind = if t.is_symlink() {
+        walk::KIND_LINK
+    } else if t.is_dir() {
+        KIND_DIR
+    } else {
+        walk::KIND_FILE
+    };
+    let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs().min(u32::MAX as u64) as u32);
+    Some(OEnt::new(path, kind, m.len(), mtime))
 }
 
 #[cfg(test)]
@@ -642,7 +679,7 @@ mod tests {
             std::fs::write(d.join(f), "x").unwrap();
         }
         let d = d.canonicalize().unwrap();
-        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let root = crate::sys::index_path(&d);
         let mut live = Live::new(base_for(&root));
         for f in ["sub", "swap"] {
             std::fs::write(d.join(f).join("new"), "x").unwrap();
@@ -673,7 +710,7 @@ mod tests {
             std::fs::write(d.join(f), "hello").unwrap();
         }
         let d = d.canonicalize().unwrap();
-        let root = d.as_os_str().as_encoded_bytes().to_vec();
+        let root = crate::sys::index_path(&d);
         let live = Live::new(base_for(&root));
         // (Folders changed since then are relisted by their own mtime.)
         let after = u32::MAX;
@@ -687,6 +724,7 @@ mod tests {
 
     /// A recursive event on a mount point (/dev here) doesn't crawl the
     /// mounted volume: it is an entry flagged as a scan flags it.
+    #[cfg(unix)]
     #[test]
     fn mount_point_not_crawled() {
         let live = Live::new(Index::build(vec![Listing::default()], 0, 0, b""));

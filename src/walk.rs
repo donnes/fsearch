@@ -1,11 +1,9 @@
 //! Parallel whole-disk enumeration. Directories fan out over a rayon pool;
-//! each is listed by the platform's sibling module (`macos`, `linux`),
-//! which also decides which mount points are crossed.
+//! each is listed by the platform's sibling module (`macos`, `linux`,
+//! `windows`), which also decides which mount points are crossed.
 
 use rayon::Scope;
 use std::collections::HashSet;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, RwLock};
 
@@ -13,6 +11,10 @@ use std::sync::{Mutex, RwLock};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
 #[cfg(target_os = "linux")]
 use linux as platform;
 #[cfg(target_os = "linux")]
@@ -20,7 +22,18 @@ pub(crate) use linux::subdirs;
 #[cfg(target_os = "macos")]
 use macos as platform;
 pub use platform::is_mount;
-use platform::{entry_count, list_fd};
+#[cfg(unix)]
+pub(crate) use unix::NOFOLLOW;
+#[cfg(unix)]
+pub(crate) use unix::denied;
+#[cfg(unix)]
+use unix::{Dir, entry_count, list};
+#[cfg(windows)]
+use windows as platform;
+#[cfg(windows)]
+pub(crate) use windows::denied;
+#[cfg(windows)]
+use windows::{Dir, entry_count, list};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -50,6 +63,16 @@ const LAZY_PREFIXES: &[&str] = &[
     "~/.cache", "~/.local/state", "~/.local/share/Trash", "~/.npm",
     "~/.cargo/registry", "~/.gradle/caches",
     "/var", "/tmp",
+];
+
+/// Their Windows counterparts: the user's and the system's temp folders,
+/// the browser and package caches, and Windows Update's downloads.
+#[cfg(windows)]
+#[rustfmt::skip]
+const LAZY_PREFIXES: &[&str] = &[
+    "~/AppData/Local/Temp", "~/AppData/Local/Microsoft/Windows/INetCache", "~/AppData/Local/npm-cache",
+    "~/.cargo/registry", "~/.gradle/caches",
+    "/C:/Windows/Temp", "/C:/Windows/SoftwareDistribution", "/C:/$Recycle.Bin",
 ];
 
 /// Folder names lazy wherever they appear. (.git is deliberately not one:
@@ -138,7 +161,7 @@ impl LazyDirs {
         let mut set = self.cachedir.write().unwrap();
         set.retain(|p| {
             let tag = [p.as_slice(), b"/", CACHE_TAG].concat();
-            std::fs::symlink_metadata(std::ffi::OsStr::from_bytes(&tag)).is_ok_and(|m| m.is_file())
+            std::fs::symlink_metadata(crate::sys::os_path(&tag)).is_ok_and(|m| m.is_file())
         });
         self.kept.store(set.len(), Ordering::Relaxed);
     }
@@ -298,25 +321,23 @@ pub fn scan_disk(threads: usize) -> Vec<Listing> {
 }
 
 fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
-    raise_fd_limit();
-    let fd = if blocked(root) { -1 } else { CString::new(root).map_or(-1, |c| unsafe { libc::open(c.as_ptr(), OPEN_DIR) }) };
+    #[cfg(unix)]
+    unix::raise_fd_limit();
+    let mut dir = if blocked(root) { None } else { Dir::open(root).ok() };
     // Paths are only tracked when there is something to skip or to learn
     // (a CACHEDIR.TAG needs its folder's path).
     let path = (SKIP.get().is_some() || LAZY.get().is_some()).then(|| root.to_vec());
     let mut l = Listing { id: 0, names: Vec::new(), ents: Vec::new() };
-    if fd >= 0 {
+    if let Some(d) = &mut dir {
         if disk {
             yield_to_searches();
         }
-        list_fd(fd, &mut l);
+        list(d, &mut l);
         learn_cachedir(path.as_deref(), &l);
     }
     // A folder holding no folder (most new ones) needs no pool: its threads
     // cost ~120 us of CPU a scan, most of what a burst of new folders costs.
     if !l.ents.iter().any(|e| e.kind & 3 == KIND_DIR && e.kind & FLAG_MOUNT == 0) {
-        if fd >= 0 {
-            unsafe { libc::close(fd) };
-        }
         for e in &mut l.ents {
             e.kind &= !MAYBE_EMPTY;
         }
@@ -327,20 +348,13 @@ fn scan_with(root: &[u8], threads: usize, disk: bool) -> Vec<Listing> {
     }
     let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).start_handler(|_| crate::no_materialize()).build().unwrap();
     let ctx = Ctx { next_id: AtomicU32::new(1), out: (0..threads + 1).map(|_| Mutex::new(Vec::new())).collect(), disk };
-    pool.scope(|s| descend(s, fd, path, l, &ctx));
+    pool.scope(|s| descend(s, dir, path, l, &ctx));
     let parts: Vec<Vec<Listing>> = ctx.out.into_iter().map(|m| m.into_inner().unwrap()).collect();
     let mut out = Vec::with_capacity(parts.iter().map(Vec::len).sum());
     for p in parts {
         out.extend(p);
     }
     out
-}
-
-fn raise_fd_limit() {
-    let mut r: libc::rlimit = unsafe { std::mem::zeroed() };
-    unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut r) };
-    r.rlim_cur = r.rlim_max.min(65536);
-    unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &r) };
 }
 
 /// List a single directory (no recursion). Subdirectories come back with
@@ -362,44 +376,27 @@ pub fn list_one(path: &[u8]) -> Option<Listing> {
     Some(l)
 }
 
-// O_NOFOLLOW only checks the last component of a full path; O_NOFOLLOW_ANY
-// refuses a link anywhere in it. It needs macOS 11, so Apple Silicon only.
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub(crate) const NOFOLLOW: i32 = libc::O_NOFOLLOW_ANY;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-pub(crate) const NOFOLLOW: i32 = libc::O_NOFOLLOW;
-
-const OPEN_DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | NOFOLLOW | libc::O_CLOEXEC;
-
-/// Directory fd shared by the tasks that still need to openat() a child.
-struct Fd(i32);
-impl Drop for Fd {
-    fn drop(&mut self) {
-        unsafe { libc::close(self.0) };
-    }
-}
-
-// Children are opened with openat() relative to the parent's fd, so paths
+// Children are opened relative to the parent (openat() on Unix), so paths
 // never get rebuilt and PATH_MAX never bites. Measured on this Mac: open() +
 // close() is ~19us per directory (two Endpoint Security clients tax every
 // open), getattrlistbulk ~14us; past ~8 threads the kernel side stops scaling.
 // 18% of directories are empty: those the parent's listing already says
 // so (rechecked with one lookup) are never opened.
-fn finish_dir<'s>(s: &Scope<'s>, mut fd: i32, mut path: Option<Vec<u8>>, mut id: u32, ctx: &'s Ctx) {
+fn finish_dir<'s>(s: &Scope<'s>, mut dir: Option<Dir>, mut path: Option<Vec<u8>>, mut id: u32, ctx: &'s Ctx) {
     loop {
         let mut l = Listing { id, names: Vec::new(), ents: Vec::new() };
-        if fd < 0 {
+        let Some(mut d) = dir else {
             push(l, ctx);
             return;
-        }
+        };
         if ctx.disk {
             yield_to_searches();
         }
-        list_fd(fd, &mut l);
+        list(&mut d, &mut l);
         learn_cachedir(path.as_deref(), &l);
-        match descend_step(s, fd, path, l, ctx) {
-            Some((next_fd, next_path, next_id)) => {
-                fd = next_fd;
+        match descend_step(s, Some(d), path, l, ctx) {
+            Some((next_dir, next_path, next_id)) => {
+                dir = next_dir;
                 path = next_path;
                 id = next_id;
             }
@@ -408,28 +405,40 @@ fn finish_dir<'s>(s: &Scope<'s>, mut fd: i32, mut path: Option<Vec<u8>>, mut id:
     }
 }
 
-/// Push `l`, the listing of `fd`, and scan its folders.
-fn descend<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, l: Listing, ctx: &'s Ctx) {
-    if let Some((next_fd, next_path, next_id)) = descend_step(s, fd, path, l, ctx) {
-        finish_dir(s, next_fd, next_path, next_id, ctx);
+/// Push `l`, the listing of `dir`, and scan its folders.
+fn descend<'s>(s: &Scope<'s>, dir: Option<Dir>, path: Option<Vec<u8>>, l: Listing, ctx: &'s Ctx) {
+    if let Some((next_dir, next_path, next_id)) = descend_step(s, dir, path, l, ctx) {
+        finish_dir(s, next_dir, next_path, next_id, ctx);
     }
 }
 
-fn open_child(parent_fd: i32, name: &CString, path: Option<&Vec<u8>>) -> i32 {
-    let cfd = unsafe { libc::openat(parent_fd, name.as_ptr(), OPEN_DIR) };
-    if cfd < 0
-        && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        && let Some(p) = path
-    {
-        DENIED.lock().unwrap().push(p.clone());
+fn open_child(parent: Option<&Dir>, name: &[u8], path: Option<&Vec<u8>>) -> Option<Dir> {
+    match parent?.child(name) {
+        Ok(d) => Some(d),
+        Err(e) => {
+            if denied(&e)
+                && let Some(p) = path
+            {
+                DENIED.lock().unwrap().push(p.clone());
+            }
+            None
+        }
     }
-    cfd
 }
+
+/// A child folder to open: its name, listing id and path (when tracked).
+type Kid = (Vec<u8>, u32, Option<Vec<u8>>);
 
 /// Push `l`, spawn all but one child directory, and return the last child to
 /// process inline (avoiding `Arc` and task spawn for leaf and single-child dirs).
-fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listing, ctx: &'s Ctx) -> Option<(i32, Option<Vec<u8>>, u32)> {
-    let mut kids = Vec::new();
+fn descend_step<'s>(
+    s: &Scope<'s>,
+    dir: Option<Dir>,
+    path: Option<Vec<u8>>,
+    mut l: Listing,
+    ctx: &'s Ctx,
+) -> Option<(Option<Dir>, Option<Vec<u8>>, u32)> {
+    let mut kids: Vec<Kid> = Vec::new();
     let mut empty = Vec::new();
     for e in l.ents.iter_mut() {
         let maybe_empty = e.kind & MAYBE_EMPTY != 0;
@@ -441,12 +450,11 @@ fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listin
                 continue;
             }
             e.child = ctx.next_id.fetch_add(1, Ordering::Relaxed);
-            let name = CString::new(name).unwrap_or_default();
             // (With paths tracked, opening is how refusals get recorded.)
-            if maybe_empty && child_path.is_none() && entry_count(fd, &name) == Some(0) {
+            if maybe_empty && child_path.is_none() && dir.as_ref().and_then(|d| entry_count(d, name)) == Some(0) {
                 empty.push(e.child);
             } else {
-                kids.push((name, e.child, child_path));
+                kids.push((name.to_vec(), e.child, child_path));
             }
         }
     }
@@ -454,27 +462,23 @@ fn descend_step<'s>(s: &Scope<'s>, fd: i32, path: Option<Vec<u8>>, mut l: Listin
     for id in empty {
         push(Listing { id, names: Vec::new(), ents: Vec::new() }, ctx);
     }
-    let Some((last_name, last_cid, last_path)) = kids.pop() else {
-        unsafe { libc::close(fd) };
-        return None;
-    };
+    let (last_name, last_cid, last_path) = kids.pop()?;
     if kids.is_empty() {
-        let cfd = open_child(fd, &last_name, last_path.as_ref());
-        unsafe { libc::close(fd) };
-        return Some((cfd, last_path, last_cid));
+        let child = open_child(dir.as_ref(), &last_name, last_path.as_ref());
+        return Some((child, last_path, last_cid));
     }
-    let me = std::sync::Arc::new(Fd(fd));
+    let me = std::sync::Arc::new(dir);
     for (name, cid, child_path) in kids {
         let parent = me.clone();
         s.spawn(move |s| {
-            let cfd = open_child(parent.0, &name, child_path.as_ref());
+            let child = open_child((*parent).as_ref(), &name, child_path.as_ref());
             drop(parent);
-            finish_dir(s, cfd, child_path, cid, ctx);
+            finish_dir(s, child, child_path, cid, ctx);
         });
     }
-    let cfd = open_child(me.0, &last_name, last_path.as_ref());
+    let child = open_child((*me).as_ref(), &last_name, last_path.as_ref());
     drop(me);
-    Some((cfd, last_path, last_cid))
+    Some((child, last_path, last_cid))
 }
 
 fn push(l: Listing, ctx: &Ctx) {
@@ -487,13 +491,8 @@ fn push(l: Listing, ctx: &Ctx) {
 
 /// Returns false if the directory could not be opened.
 fn list_into(path: &[u8], l: &mut Listing) -> bool {
-    let Ok(cpath) = CString::new(path) else { return false };
-    let fd = unsafe { libc::open(cpath.as_ptr(), OPEN_DIR) };
-    if fd < 0 {
-        return false;
-    }
-    list_fd(fd, l);
-    unsafe { libc::close(fd) };
+    let Ok(mut d) = Dir::open(path) else { return false };
+    list(&mut d, l);
     true
 }
 
@@ -512,11 +511,20 @@ mod tests {
             s.unit(p).map(|n| &p[..n])
         }
         // The system's churn folder.
-        let var: &[u8] = if cfg!(target_os = "macos") { b"/private/var" } else { b"/var" };
+        let var: &[u8] = if cfg!(target_os = "macos") {
+            b"/private/var"
+        } else if cfg!(windows) {
+            b"/C:/Windows/Temp"
+        } else {
+            b"/var"
+        };
         let at = |p: &str| [var, p.as_bytes()].concat();
         assert_eq!(unit(&s, &at("/folders/zz/x")), Some(&at("/folders")[..]));
         assert_eq!(unit(&s, var), Some(var));
-        assert_eq!(unit(&s, b"/home/u/.cache/foo/deep"), Some(&b"/home/u/.cache/foo"[..]));
+        // A cache in home.
+        let cache: &[u8] = if cfg!(windows) { b"/home/u/AppData/Local/Temp" } else { b"/home/u/.cache" };
+        let cached = |p: &str| [cache, p.as_bytes()].concat();
+        assert_eq!(unit(&s, &cached("/foo/deep")), Some(&cached("/foo")[..]));
         assert_eq!(unit(&s, b"/a/b/node_modules/c/d"), Some(&b"/a/b/node_modules"[..]));
         assert_eq!(unit(&s, b"/a/b/node_modules"), Some(&b"/a/b/node_modules"[..]));
         assert_eq!(unit(&s, b"/x/__pycache__/m"), Some(&b"/x/__pycache__"[..]));

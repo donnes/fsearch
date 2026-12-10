@@ -970,10 +970,11 @@ fn glob_alt(a: &str) -> Result<Alt, String> {
 }
 
 /// The real path of `p` (the index holds real paths: /etc is
-/// /private/etc), or `p` if it has none. Resolving costs a few syscalls
-/// (~4 us), as much as a whole search in a small folder, and searches in
-/// one folder come in a row (typing): the last answer holds for a second,
-/// less than the index takes to see most changes anyway.
+/// /private/etc), or `p` if it has none, as the index spells paths.
+/// Resolving costs a few syscalls (~4 us), as much as a whole search in a
+/// small folder, and searches in one folder come in a row (typing): the
+/// last answer holds for a second, less than the index takes to see most
+/// changes anyway.
 fn real_path(p: String) -> String {
     static LAST: std::sync::Mutex<Option<(String, String, std::time::Instant)>> = std::sync::Mutex::new(None);
     let mut last = LAST.lock().unwrap();
@@ -983,7 +984,8 @@ fn real_path(p: String) -> String {
     {
         return to.clone();
     }
-    let to = std::fs::canonicalize(&p).map_or_else(|_| p.clone(), |c| c.to_string_lossy().into_owned());
+    let index = |p: &std::path::Path| String::from_utf8_lossy(&crate::sys::index_path(p)).into_owned();
+    let to = std::fs::canonicalize(crate::sys::os_path(p.as_bytes())).map_or_else(|_| index(p.as_ref()), |c| index(&c));
     *last = Some((p, to.clone(), std::time::Instant::now()));
     to
 }
@@ -1044,9 +1046,9 @@ fn normalized(s: &str, form: isize) -> Option<String> {
     }
 }
 
-/// Linux has no CoreFoundation: names match in the form they were stored,
-/// which Linux leaves as written (nearly always composed).
-#[cfg(target_os = "linux")]
+/// Elsewhere there is no CoreFoundation: names match in the form they were
+/// stored, which Linux and Windows leave as written (nearly always composed).
+#[cfg(not(target_os = "macos"))]
 fn normalized(_s: &str, _form: isize) -> Option<String> {
     None
 }
@@ -5043,5 +5045,16 @@ mod tests {
             *live.names_cache.last.lock().unwrap() = None;
             assert_eq!(pairs(searcher.search_once(&q)), want, "search deep={}", q.tokens[0].deep);
         }
+    }
+
+    /// A folder scope written as Windows writes paths is the index's path,
+    /// and `~` is home.
+    #[cfg(windows)]
+    #[test]
+    fn windows_scope_is_an_index_path() {
+        let scope = |q: &str| Query::parse(q, "/C:/Users/u").unwrap().scope.map(|s| String::from_utf8(s).unwrap());
+        assert_eq!(scope(r"in:C:\Windows").as_deref(), Some("/C:/Windows"));
+        assert_eq!(scope(r"in:c:\windows\").as_deref(), Some("/C:/Windows"));
+        assert_eq!(scope("in:~/nonexistent-fsearch").as_deref(), Some("/C:/Users/u/nonexistent-fsearch"));
     }
 }
