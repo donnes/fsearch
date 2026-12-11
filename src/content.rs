@@ -27,9 +27,7 @@ use rayon::prelude::*;
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::{Class, Hir, HirKind};
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -1542,7 +1540,7 @@ impl<'a> Scope<'a> {
         {
             return g.clone();
         }
-        let g = std::fs::read(OsStr::from_bytes(path)).ok().and_then(|t| Globs::parse(&t)).map(Arc::new);
+        let g = std::fs::read(crate::sys::os_path(path)).ok().and_then(|t| Globs::parse(&t)).map(Arc::new);
         parsed.insert(path.to_vec(), (size, mtime, g.clone()));
         g
     }
@@ -1573,7 +1571,7 @@ impl<'a> Scope<'a> {
         if (self.look)(&dot).is_none_or(|(kind, ..)| kind & 3 != KIND_FILE) {
             return false;
         }
-        let text = std::fs::read(OsStr::from_bytes(&dot)).unwrap_or_default();
+        let text = std::fs::read(crate::sys::os_path(&dot)).unwrap_or_default();
         let to = text.strip_prefix(b"gitdir:").map_or(&b""[..], <[u8]>::trim_ascii);
         to.strip_suffix(b"/").unwrap_or(to).rsplit(|&b| b == b'/').nth(1) == Some(&b"worktrees"[..])
     }
@@ -1680,7 +1678,7 @@ impl<'a> Scope<'a> {
 /// user's git config, else ~/.config/git/ignore.
 fn excludes_file(home: &[u8]) -> Vec<u8> {
     for config in [&b"/.gitconfig"[..], b"/.config/git/config"] {
-        let Ok(text) = std::fs::read(OsStr::from_bytes(&[home, config].concat())) else { continue };
+        let Ok(text) = std::fs::read(crate::sys::os_path(&[home, config].concat())) else { continue };
         let (mut core, mut found) = (false, None);
         for l in text.split(|&b| b == b'\n').map(<[u8]>::trim_ascii) {
             if l.starts_with(b"[") {
@@ -1708,10 +1706,10 @@ fn git_dir(dir: &[u8], kind: u8) -> Option<Vec<u8>> {
     if kind & 3 == KIND_DIR {
         return Some(dot);
     }
-    let text = std::fs::read(OsStr::from_bytes(&dot)).ok()?;
+    let text = std::fs::read(crate::sys::os_path(&dot)).ok()?;
     let to = text.strip_prefix(b"gitdir:")?.trim_ascii();
     let git = if to.starts_with(b"/") { to.to_vec() } else { join(dir, to) };
-    Some(match std::fs::read(OsStr::from_bytes(&join(&git, b"commondir"))) {
+    Some(match std::fs::read(crate::sys::os_path(&join(&git, b"commondir"))) {
         Ok(c) if c.trim_ascii().starts_with(b"/") => c.trim_ascii().to_vec(),
         Ok(c) => join(&git, c.trim_ascii()),
         Err(_) => git,
@@ -3518,9 +3516,9 @@ fn readers_more() -> usize {
     })
 }
 
-/// READERS_MORE, but no more than the cores: Linux doesn't say which are
-/// efficiency cores.
-#[cfg(target_os = "linux")]
+/// READERS_MORE, but no more than the cores: Linux and Windows don't say
+/// which are efficiency cores.
+#[cfg(not(target_os = "macos"))]
 fn readers_more() -> usize {
     std::thread::available_parallelism().map_or(READERS, |n| n.get()).clamp(READERS, READERS_MORE)
 }
@@ -3560,7 +3558,7 @@ fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
     r
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 fn without_materializing<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
@@ -4807,11 +4805,31 @@ pub fn open_regular(path: &[u8]) -> Option<std::fs::File> {
 }
 
 /// `open_regular`, and the file's size.
+#[cfg(unix)]
 fn open_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
     let f =
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK | crate::walk::NOFOLLOW).open(std::ffi::OsStr::from_bytes(path)).ok()?;
+    let m = f.metadata().ok()?;
+    m.is_file().then_some((f, m.len()))
+}
+
+/// `open_regular`, and the file's size. A cloud file (OneDrive's, say) whose
+/// contents aren't on this PC is skipped: reading it would download it.
+#[cfg(windows)]
+fn open_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    let path = crate::sys::os_path(path);
+    let remote = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
+    let m = std::fs::symlink_metadata(&path).ok()?;
+    if !m.is_file() || m.file_attributes() & remote != 0 {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path).ok()?;
     let m = f.metadata().ok()?;
     m.is_file().then_some((f, m.len()))
 }
@@ -4823,6 +4841,7 @@ fn open_ahead(path: &[u8]) -> Option<std::fs::File> {
 }
 
 /// `open_ahead`, and the file's size.
+#[cfg(unix)]
 fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
     use std::os::unix::io::AsRawFd;
     let (f, len) = open_sized(path)?;
@@ -4836,6 +4855,12 @@ fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
         libc::posix_fadvise(f.as_raw_fd(), 0, len.min(MAX_REPO_FILE + 1) as libc::off_t, libc::POSIX_FADV_WILLNEED)
     };
     Some((f, len))
+}
+
+/// Windows reads ahead on its own as a file is read in order.
+#[cfg(windows)]
+fn open_ahead_sized(path: &[u8]) -> Option<(std::fs::File, u64)> {
+    open_sized(path)
 }
 
 #[cfg(test)]
@@ -4886,7 +4911,7 @@ mod tests {
         let p = d.join("grew.txt");
         std::fs::write(&p, "needle\n").unwrap();
         let mut docs = Docs::default();
-        docs.push(p.as_os_str().as_bytes(), 0, 1);
+        docs.push(&crate::sys::index_path(&p), 0, 1);
         let mut c = Content::open(d.join("idx"));
         let id = c.alloc_id();
         c.push(build_segment(&c.dir, id, &docs, 0..1).unwrap());
@@ -4896,7 +4921,7 @@ mod tests {
         let changed = c.changed_dirs(u32::MAX);
         let _ = std::fs::remove_dir_all(&d);
         assert_eq!(found, 0, "opened");
-        assert_eq!(changed, vec![d.as_os_str().as_bytes().to_vec()]);
+        assert_eq!(changed, vec![crate::sys::index_path(&d)]);
     }
 
     /// `$` ends a line before a \r\n as before a \n.
@@ -4920,7 +4945,7 @@ mod tests {
         for (name, text) in [("b.txt", "dear ÉMILE\n"), ("c.txt", "a key for émile\n"), ("d.txt", "none\n")] {
             let p = d.join(name);
             std::fs::write(&p, text).unwrap();
-            docs.push(p.as_os_str().as_bytes(), text.len() as u64, 1);
+            docs.push(&crate::sys::index_path(&p), text.len() as u64, 1);
         }
         docs.sort();
         let mut c = Content::open(d.join("idx"));
@@ -4930,7 +4955,8 @@ mod tests {
             let mut g = Grep::new(pattern, mode).unwrap();
             g.budget = None;
             let r = c.search(&g, &Query::parse("", "/h").unwrap());
-            let mut f: Vec<String> = r.files.iter().map(|f| String::from_utf8_lossy(&f.path[d.as_os_str().len() + 1..]).into_owned()).collect();
+            let mut f: Vec<String> =
+                r.files.iter().map(|f| String::from_utf8_lossy(&f.path[crate::sys::index_path(&d).len() + 1..]).into_owned()).collect();
             f.sort();
             f
         };
@@ -5003,7 +5029,7 @@ mod tests {
         let p = d.join("a.txt");
         std::fs::write(&p, "text\n").unwrap();
         let mut docs = Docs::default();
-        docs.push(p.as_os_str().as_bytes(), 5, 1);
+        docs.push(&crate::sys::index_path(&p), 5, 1);
         let seg = build_segment(&d, 1, &docs, 0..1).unwrap();
         assert_eq!(seg.live_docs, 1);
         std::fs::write(dead_path(&d, 1), u64::MAX.to_le_bytes()).unwrap();

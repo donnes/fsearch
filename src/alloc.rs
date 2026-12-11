@@ -149,12 +149,35 @@ fn take(l: Layout) -> Option<*mut u8> {
     FREE.with(|f| unsafe { (*f.get()).take(fit(l.size())) })
 }
 
+/// Fresh pages straight from the OS, or null.
+#[cfg(unix)]
+fn map(size: usize) -> *mut u8 {
+    let p = unsafe { libc::mmap(std::ptr::null_mut(), size, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
+    if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 }
+}
+
+#[cfg(unix)]
+unsafe fn unmap(p: *mut u8, size: usize) {
+    unsafe { libc::munmap(p as *mut libc::c_void, size) };
+}
+
+/// Fresh pages straight from the OS, or null. (VirtualAlloc aligns to 64 KB.)
+#[cfg(windows)]
+fn map(size: usize) -> *mut u8 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    unsafe { VirtualAlloc(std::ptr::null(), size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as *mut u8 }
+}
+
+#[cfg(windows)]
+unsafe fn unmap(p: *mut u8, _size: usize) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    unsafe { VirtualFree(p.cast(), 0, MEM_RELEASE) };
+}
+
 unsafe impl GlobalAlloc for Alloc {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         if l.size() >= BIG && l.align() <= 16384 {
-            let p =
-                unsafe { libc::mmap(std::ptr::null_mut(), l.size(), libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANON, -1, 0) };
-            return if p == libc::MAP_FAILED { std::ptr::null_mut() } else { p as *mut u8 };
+            return map(l.size());
         }
         take(l).unwrap_or_else(|| unsafe { System.alloc(small(l)) })
     }
@@ -175,7 +198,7 @@ unsafe impl GlobalAlloc for Alloc {
 
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
         if l.size() >= BIG && l.align() <= 16384 {
-            unsafe { libc::munmap(p as *mut libc::c_void, l.size()) };
+            unsafe { unmap(p, l.size()) };
             return;
         }
         let kept = l.align() <= 16 && FREE.with(|f| unsafe { (*f.get()).keep(list(l.size()), p) });
