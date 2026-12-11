@@ -2,15 +2,13 @@
 //! folder events with ids, from ReadDirectoryChangesW.
 //!
 //! - One watch covers a folder and everything under it, so each process
-//!   watches the roots (the user's home) and the data dir for itself; there
-//!   is no journal for followers to read, as on Linux.
+//!   watches the roots (every local drive) and the data dir for itself;
+//!   there is no journal for followers to read, as on Linux.
 //! - Ids are wall-clock nanoseconds, as on Linux, and Windows keeps no
 //!   history either: a stream asked to start in the past sends a
 //!   must-scan-subdirs event on "/" instead, which the engine answers by
 //!   relisting what changed. A change buffer that overflowed is a kernel
 //!   drop, answered the same way.
-//! - Folders outside the roots are never heard: the relist at launch is
-//!   how their changes are found.
 
 use std::collections::HashSet;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -39,7 +37,7 @@ pub struct Event {
     pub stream: u32,
 }
 
-/// The folders watched with everything under them: the user's home, set
+/// The folders watched with everything under them: the local drives, set
 /// by `Engine::start`.
 pub static ROOTS: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
 
@@ -157,7 +155,7 @@ impl Watch {
             return Err(std::io::Error::last_os_error());
         }
         let done = Handle(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) });
-        let mut w = Box::new(Watch { dir: Handle(h), done, ov: unsafe { std::mem::zeroed() }, buf: vec![0u32; 16 * 1024] });
+        let mut w = Box::new(Watch { dir: Handle(h), done, ov: unsafe { std::mem::zeroed() }, buf: vec![0u32; 64 * 1024] });
         w.read()?;
         Ok(w)
     }

@@ -282,9 +282,12 @@ impl Engine {
             opts.home = String::from_utf8_lossy(&crate::sys::index_path(Path::new(&opts.home))).into_owned();
         }
         // Home is what inotify watches, by its real path, as the index has it.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         let _ = fsevents::ROOTS
             .set(vec![Path::new(&opts.home).canonicalize().map_or_else(|_| opts.home.clone().into_bytes(), |p| crate::sys::index_path(&p))]);
+        // Windows watches each local drive whole: one handle covers it all.
+        #[cfg(windows)]
+        let _ = fsevents::ROOTS.set(walk::local_drives());
         // One writer per index: a second one would race index writes. The
         // lock dies with the process.
         let lock = std::fs::File::create(opts.dir.join("daemon.lock")).map_err(|e| e.to_string())?;

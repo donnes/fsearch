@@ -159,6 +159,17 @@ fn crosses(letter: u8) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, DRIVE_FIXED | DRIVE_RAMDISK)
 }
 
+/// The drives the crawl crosses into, as the index spells them (`/C:`).
+pub(crate) fn local_drives() -> Vec<Vec<u8>> {
+    let mut l = Listing::default();
+    list_drives(&mut l);
+    l.ents
+        .iter()
+        .filter(|e| e.kind & FLAG_MOUNT == 0)
+        .map(|e| crate::live::join(b"/", &l.names[e.name_off as usize..][..e.name_len as usize]))
+        .collect()
+}
+
 /// Windows lists every entry with its attributes, so a folder is never
 /// known to be empty before it is opened.
 pub(super) fn entry_count(_dir: &Dir, _name: &[u8]) -> Option<u32> {

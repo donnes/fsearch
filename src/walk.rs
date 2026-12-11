@@ -33,6 +33,8 @@ use windows as platform;
 #[cfg(windows)]
 pub(crate) use windows::denied;
 #[cfg(windows)]
+pub(crate) use windows::local_drives;
+#[cfg(windows)]
 use windows::{Dir, entry_count, list};
 
 pub const NONE: u32 = u32::MAX;
