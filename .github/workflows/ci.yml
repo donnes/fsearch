@@ -1,0 +1,46 @@
+# Format, clippy and tests on every platform fsearch runs on, for pull
+# requests and main.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            runner: macos-15
+            targets: --all-targets
+          - name: Linux
+            runner: ubuntu-24.04
+            targets: --all-targets
+          # The examples drive the daemon, which serves a Unix socket.
+          - name: Windows
+            runner: windows-2025
+            targets: --lib --bins --tests
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy ${{ matrix.targets }} --locked -- -D warnings
+      - name: Tests
+        run: cargo test ${{ matrix.targets }} --locked
