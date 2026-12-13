@@ -1899,6 +1899,11 @@ mod tests {
         assert!(wait(&|| s.streams.load(Ordering::Relaxed) == 1, REPLAY_QUIET * 3), "the save's replay wasn't retried");
         assert_eq!(s.since.load(Ordering::Relaxed), saved, "the retry doesn't replay from the save");
         assert!(!relisted(), "the first drop relisted instead of retrying");
+        // The real retry stream, started at the journal head, ends its
+        // replay as soon as fseventsd answers, and its drop has to come
+        // during that replay: hold the replay open, as the drop would find it.
+        wait(&|| !s.replaying.load(Ordering::Relaxed), REPLAY_QUIET * 3);
+        s.replaying.store(true, Ordering::Relaxed);
         // The retry drops too. Waiting to replay again would start the next
         // stream from the save, and never relist.
         let head = fsevents::current_id();
