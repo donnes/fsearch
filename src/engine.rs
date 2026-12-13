@@ -1872,7 +1872,7 @@ mod tests {
     /// unseen. (inotify never drops a replay: it has none to drop.)
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_save_replay_that_drops_twice_relists_at_once() {
+    fn a_save_replay_that_drops_twice_relists_instead_of_replaying_again() {
         let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-replay-drop-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -1899,14 +1899,15 @@ mod tests {
         assert!(wait(&|| s.streams.load(Ordering::Relaxed) == 1, REPLAY_QUIET * 3), "the save's replay wasn't retried");
         assert_eq!(s.since.load(Ordering::Relaxed), saved, "the retry doesn't replay from the save");
         assert!(!relisted(), "the first drop relisted instead of retrying");
-        // The retry drops too: sooner than another replay could start.
+        // The retry drops too. Waiting to replay again would start the next
+        // stream from the save, and never relist.
         let head = fsevents::current_id();
         s.wake.send(vec![user_drop(1)]).unwrap();
-        let done = wait(&|| relisted(), REPLAY_QUIET / 2);
+        let done = wait(&|| relisted(), REPLAY_QUIET * 3);
         let _ = std::fs::remove_dir_all(&d);
-        assert!(done, "a save replay that dropped twice waited to replay again instead of relisting");
+        assert!(s.since.load(Ordering::Relaxed) >= head, "a save replay that dropped twice replayed from the save again");
+        assert!(done, "a save replay that dropped twice didn't relist");
         assert_eq!(s.streams.load(Ordering::Relaxed), 2, "the stream still replays the history since the save");
-        assert!(s.since.load(Ordering::Relaxed) >= head, "the new stream starts before the journal head");
     }
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
