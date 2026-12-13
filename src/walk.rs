@@ -572,10 +572,13 @@ mod tests {
         crate::live::for_each_path(&ls, r, |p, _| paths.push(p));
         let has = |suffix: &[u8]| paths.iter().any(|p| p.ends_with(suffix));
         assert!(has(b"/CACHEDIR.TAG") && has(b"/deep") && has(b"/index.js") && has(b"/app.rs"));
-        // The tagged folder was learned: paths beneath it are lazy.
+        // The tagged folder was learned: paths beneath it are lazy, in its
+        // unit or in target/'s, which holds cargo's own CACHEDIR.TAG and is
+        // learned once any test lists it.
         let tagged = [r, b"/cache"].concat();
         assert!(LAZY.get().unwrap().cachedir.read().unwrap().contains(&tagged.to_vec()));
-        assert_eq!(LAZY.get().unwrap().unit(&[tagged.as_slice(), b"/x"].concat()), Some(tagged.len()));
+        let unit = LAZY.get().unwrap().unit(&[tagged.as_slice(), b"/x"].concat());
+        assert!(unit.is_some_and(|n| n == tagged.len() || tagged.get(..n).is_some_and(|p| p.ends_with(b"/target"))), "{unit:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
