@@ -133,10 +133,12 @@ follow.
   local disk's own mounts only: not /proc, /sys, /dev, /run, network
   shares, /mnt, /media, or unmounted btrfs subvolumes (snapshots). The
   whole disk here, 3M entries, lists in about 1 s warm.
-- Follows changes with inotify, one watch per folder under home. Churn
-  folders (caches, `node_modules`, `CACHEDIR.TAG` folders) are watched at
-  their top and rescanned whole when that changes. Every process shares
-  `fs.inotify.max_user_watches`; when it runs out, `status` says so in
+- Follows changes with inotify, walking home breadth-first up to a budget
+  (1/8 of `fs.inotify.max_user_watches`, capped at 32,768) so IDEs and
+  other apps keep most of the limit. Churn and toolchain folders (caches,
+  `~/.local/share` apps, `node_modules`, `.git/objects`, `CACHEDIR.TAG`
+  folders) are watched at their top and rescanned whole when that changes.
+  When the budget or system limit is reached, `status` says so in
   `watch_error`.
 - Only the process that owns the index watches home. It appends what it
   hears to `fsearch-events` in the data dir, and every other process
