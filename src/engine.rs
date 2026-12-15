@@ -638,6 +638,12 @@ impl Shared {
         self.replaying.store(true, Ordering::Relaxed);
         self.since.store(since, Ordering::Relaxed);
         let n = self.streams.fetch_add(1, Ordering::Relaxed) + 1;
+        // On Linux, drop the previous stream first so its inotify watches are
+        // released before the new stream adds its own.
+        #[cfg(target_os = "linux")]
+        {
+            *self.stream.lock().unwrap() = None;
+        }
         // 0.5 s of latency lets fseventsd batch a burst of churn into one
         // wakeup instead of one per write (an isolated change still arrives
         // at once: the stream keeps NO_DEFER). `Pace` keeps a busy folder

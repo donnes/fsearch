@@ -2,12 +2,13 @@
 //! folder events with ids, from inotify.
 //!
 //! inotify watches one folder at a time and keeps no history, so:
-//! - Every folder under the roots (the user's home) gets a watch, except
-//!   inside churn folders (a folder right in a lazy prefix such as
-//!   ~/.cache, a node_modules, a folder holding a CACHEDIR.TAG). Those are
-//!   watched at their top only, and a change there rescans them whole:
-//!   they hold most of a developer's folders, and every watch counts
-//!   against fs.inotify.max_user_watches, shared by the user's processes.
+//! - Folders under the roots (the user's home) are watched breadth-first
+//!   (visible folders before hidden ones at each depth), up to a polite budget
+//!   (1/8 of fs.inotify.max_user_watches, capped at 32,768) so the rest of the
+//!   user's processes (IDEs, browsers, dev servers) keep most of the limit.
+//! - Churn, toolchain and cache folders (caches, ~/.local/share apps,
+//!   node_modules, .git/objects, CACHEDIR.TAG folders, etc.) are watched at
+//!   their top only, and a change there rescans them whole.
 //! - Ids are wall-clock nanoseconds, so a save's id compares across
 //!   processes as an FSEvents id does.
 //! - A stream asked to start in the past can't replay what it missed: it
@@ -21,8 +22,8 @@
 //!   the data dir, and followers tail that with one watch on the data dir.
 
 use crate::live::join;
-use crate::walk::{self, LazyDirs};
-use rayon::Scope;
+use crate::walk;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{CString, OsStr};
 use std::fs::File;
@@ -91,10 +92,102 @@ fn log(msg: impl AsRef<str>) {
     eprintln!("{} {}", crate::query::now_secs(), msg.as_ref());
 }
 
+/// At most this share of `fs.inotify.max_user_watches` (1/8) and never more
+/// than `MAX_WATCHES`, leaving the bulk of the per-user limit for IDEs,
+/// browsers and other desktop apps.
+const WATCH_SHARE: usize = 8;
+const MAX_WATCHES: usize = 32_768;
+const FALLBACK_WATCHES: usize = 8_192;
+
+fn read_watch_limit() -> Option<usize> {
+    std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").ok()?.trim().parse().ok()
+}
+
+fn watch_budget(limit: Option<usize>) -> usize {
+    match limit {
+        Some(0) => 0,
+        Some(limit) => (limit / WATCH_SHARE).clamp(1, MAX_WATCHES),
+        None => FALLBACK_WATCHES,
+    }
+}
+
+/// Prefixes whose direct children are each watched as one sealed folder
+/// (not descended into). Longest matching prefix wins, so `~/.local/share/Trash`
+/// still watches `Trash/files` and `Trash/info` while the rest of
+/// `~/.local/share` (Steam, Flatpak, containers, toolchains) takes one watch
+/// per app.
+#[rustfmt::skip]
+const SEAL_PREFIXES: &[&str] = &[
+    "~/.cache", "~/.local/state", "~/.local/share", "~/.local/share/Trash",
+    "~/.var", "~/snap",
+    "~/.npm", "~/.bun", "~/.yarn", "~/.pnpm-store",
+    "~/.nvm", "~/.fnm", "~/.pyenv", "~/.rbenv", "~/.rustup",
+    "~/.cargo/registry", "~/.cargo/git", "~/.cargo/advisory-dbs",
+    "~/.gradle", "~/.m2", "~/.nuget", "~/.pub-cache",
+    "~/.conda", "~/.virtualenvs",
+    "~/.android", "~/.steam", "~/.wine",
+    "~/go/pkg",
+    "/var", "/tmp",
+];
+
+/// Folder names sealed wherever they appear under home: their top folder is
+/// watched so a change there rescans them, without spending watches on every
+/// subfolder inside.
+#[rustfmt::skip]
+const SEAL_NAMES: &[&str] = &[
+    "node_modules", "__pycache__",
+    ".venv", "venv", ".tox",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache",
+    ".gradle", ".terraform", "Pods",
+];
+
+/// Linux watch-sealing rules: what gets watched at its top only so huge
+/// caches, app stores and package trees don't eat the inotify budget.
+struct Seal {
+    /// Absolute normalized prefixes, longest first.
+    prefixes: Vec<Vec<u8>>,
+    names: Vec<Vec<u8>>,
+}
+
+impl Seal {
+    fn build(home: &[u8]) -> Self {
+        let mut prefixes: Vec<Vec<u8>> = SEAL_PREFIXES.iter().map(|p| walk::expand(p.as_bytes(), home)).collect();
+        prefixes.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        let names = SEAL_NAMES.iter().map(|n| n.as_bytes().to_vec()).collect();
+        Self { prefixes, names }
+    }
+
+    fn seals(&self, dir: &[u8]) -> bool {
+        for p in &self.prefixes {
+            if dir == p.as_slice() {
+                return false;
+            }
+            if dir.starts_with(p.as_slice()) && dir.get(p.len()) == Some(&b'/') {
+                return true;
+            }
+        }
+        // `.git/objects` holds up to 256 fan-out buckets per repo while `.git`
+        // itself (HEAD, index, refs, info/exclude) stays watched.
+        if dir.ends_with(b"/.git/objects") {
+            return true;
+        }
+        let base = dir.rsplit(|&b| b == b'/').next().unwrap_or(dir);
+        self.names.iter().any(|n| base == n.as_slice())
+    }
+}
+
+/// Whether `path` has a dot-prefixed component below `root`.
+fn under_hidden(path: &[u8], root: &[u8]) -> bool {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    rel.split(|&b| b == b'/').any(|part| part.starts_with(b"."))
+}
+
 /// A running stream; dropping it stops it.
 pub struct Stream {
     /// Written to stop the reading thread, if one runs.
     stop: Option<Arc<OwnedFd>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Stream {
@@ -103,13 +196,17 @@ impl Drop for Stream {
             let one = 1u64;
             unsafe { libc::write(stop.as_raw_fd(), (&raw const one).cast(), 8) };
         }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
 /// Watch the roots (and `ours`, the data dir) from `since`. Returns once
-/// every folder is watched; batches of folder events, stamped with `stream`,
-/// arrive on `tx` until the returned stream is dropped. A follower (not
-/// `owner`) reads them from the owner's journal instead.
+/// every folder within the budget is watched; batches of folder events,
+/// stamped with `stream`, arrive on `tx` until the returned stream is
+/// dropped. A follower (not `owner`) reads them from the owner's journal
+/// instead.
 pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], owner: bool) -> Stream {
     // Anything but the id `current_id` just handed out asks for history.
     let replay = since == 0 || since != FRESH.load(Ordering::SeqCst);
@@ -121,29 +218,41 @@ pub fn watch(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], owner
         *ERROR.lock().unwrap() = Some(e);
         let scan = replay.then(|| Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS, id: next_id(), stream });
         let _ = tx.send(scan.into_iter().chain([Event { path: b"/".to_vec(), flags: HISTORY_DONE, id: next_id(), stream }]).collect());
-        return Stream { stop: None };
+        return Stream { stop: None, thread: None };
     };
     let stop = Arc::new(stop);
     let running = Some(stop.clone());
-    if owner {
-        watch_roots(since, replay, tx, stream, ours, fd, stop);
-    } else {
-        tail(since, tx, stream, ours, fd, stop);
-    }
-    Stream { stop: running }
+    let thread = if owner { watch_roots(since, replay, tx, stream, ours, fd, stop) } else { tail(since, tx, stream, ours, fd, stop) };
+    Stream { stop: running, thread: Some(thread) }
 }
 
-fn watch_roots(since: u64, replay: bool, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedFd, stop: Arc<OwnedFd>) {
+fn watch_roots(
+    since: u64,
+    replay: bool,
+    tx: Sender<Vec<Event>>,
+    stream: u32,
+    ours: &[u8],
+    fd: OwnedFd,
+    stop: Arc<OwnedFd>,
+) -> std::thread::JoinHandle<()> {
     let roots = ROOTS.get().cloned().unwrap_or_default();
     let mut w = Watches {
         fd,
         dirs: HashMap::new(),
         wds: BTreeMap::new(),
-        churn: LazyDirs::build(roots.first().map_or(b"/".as_slice(), Vec::as_slice), false),
+        seal: Seal::build(roots.first().map_or(b"/".as_slice(), Vec::as_slice)),
+        budget: watch_budget(read_watch_limit()),
     };
     *ERROR.lock().unwrap() = None;
     let t = std::time::Instant::now();
-    for root in roots.iter().chain((!roots.iter().any(|r| crate::engine::under(ours, r))).then_some(&ours.to_vec())) {
+    // Watch the data dir first so a tight budget (or sealing ~/.local/share)
+    // never leaves it unwatched.
+    if roots.iter().any(|r| crate::engine::under(ours, r)) {
+        w.add_one(ours);
+    } else {
+        w.add_tree(ours);
+    }
+    for root in &roots {
         w.add_tree(root);
     }
     if !roots.is_empty() {
@@ -159,12 +268,12 @@ fn watch_roots(since: u64, replay: bool, tx: Sender<Vec<Event>>, stream: u32, ou
     }
     first.push(Event { path: b"/".to_vec(), flags: HISTORY_DONE, id: next_id(), stream });
     let _ = tx.send(first);
-    std::thread::Builder::new().name("fsearch-inotify".into()).spawn(move || w.run(&stop, &tx, stream, journal)).expect("spawn");
+    std::thread::Builder::new().name("fsearch-inotify".into()).spawn(move || w.run(&stop, &tx, stream, journal)).expect("spawn")
 }
 
 /// Follow the owner's journal in `ours` from `since`: what it holds past
 /// `since` first, then what the owner appends.
-fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedFd, stop: Arc<OwnedFd>) {
+fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedFd, stop: Arc<OwnedFd>) -> std::thread::JoinHandle<()> {
     let dir = Path::new(OsStr::from_bytes(ours));
     let watched = CString::new(ours).is_ok_and(|c| {
         let mask = libc::IN_CREATE | libc::IN_MODIFY | libc::IN_MOVED_TO | libc::IN_ONLYDIR;
@@ -208,7 +317,7 @@ fn tail(since: u64, tx: Sender<Vec<Event>>, stream: u32, ours: &[u8], fd: OwnedF
                 }
             }
         })
-        .expect("spawn");
+        .expect("spawn")
 }
 
 /// The journal's name in the data dir, and the name it is written under
@@ -362,16 +471,10 @@ struct Watches {
     dirs: HashMap<i32, (Vec<u8>, bool)>,
     /// Watch by folder, to find a moved folder's subtree.
     wds: BTreeMap<Vec<u8>, i32>,
-    /// The churn folders: the default lazy set, whatever LAZY says.
-    churn: LazyDirs,
-}
-
-/// A folder tree being watched (see `visit`).
-struct Visit<'a> {
-    fd: i32,
-    churn: &'a LazyDirs,
-    found: Mutex<Vec<(Vec<u8>, i32, bool)>>,
-    full: AtomicBool,
+    /// Which folders are sealed (watched at their top only).
+    seal: Seal,
+    /// Maximum watches this instance will hold.
+    budget: usize,
 }
 
 /// Threads for watching a tree: opening and listing its folders scales,
@@ -381,19 +484,26 @@ fn pool() -> &'static rayon::ThreadPool {
     POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(8).thread_name(|i| format!("fsearch-watch-{i}")).build().unwrap())
 }
 
+struct Watched {
+    path: Vec<u8>,
+    wd: i32,
+    sealed: bool,
+    children: Vec<Vec<u8>>,
+}
+
 /// Watch `path`, then list it for the folders to watch below it: a folder
 /// made after the listing is heard by the watch.
-fn visit<'s>(s: &Scope<'s>, path: Vec<u8>, v: &'s Visit<'s>) {
-    if v.full.load(Ordering::Relaxed) || walk::blocked(&path) {
-        return;
+fn watch_one(fd: i32, path: Vec<u8>, seal: &Seal, enospc: &AtomicBool) -> Option<Watched> {
+    if enospc.load(Ordering::Relaxed) || walk::blocked(&path) {
+        return None;
     }
-    let Ok(c) = CString::new(path.as_slice()) else { return };
-    let wd = unsafe { libc::inotify_add_watch(v.fd, c.as_ptr(), MASK) };
+    let c = CString::new(path.as_slice()).ok()?;
+    let wd = unsafe { libc::inotify_add_watch(fd, c.as_ptr(), MASK) };
     if wd < 0 {
         if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
-            v.full.store(true, Ordering::Relaxed);
+            enospc.store(true, Ordering::Relaxed);
         }
-        return;
+        return None;
     }
     let dir = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
     let (kids, tagged) = if dir >= 0 {
@@ -403,38 +513,101 @@ fn visit<'s>(s: &Scope<'s>, path: Vec<u8>, v: &'s Visit<'s>) {
     } else {
         (Vec::new(), false)
     };
-    let sealed = tagged || v.churn.seals(&path);
-    if !sealed {
-        for k in kids {
-            let p = join(&path, k.to_bytes());
-            s.spawn(move |s| visit(s, p, v));
-        }
-    }
-    v.found.lock().unwrap().push((path, wd, sealed));
+    let sealed = tagged || seal.seals(&path);
+    let children = if sealed { Vec::new() } else { kids.into_iter().map(|k| join(&path, k.to_bytes())).collect() };
+    Some(Watched { path, wd, sealed, children })
 }
 
 impl Watches {
-    /// Watch `root` and the folders below it.
+    fn record(&mut self, path: Vec<u8>, wd: i32, sealed: bool) {
+        if let Some((old, _)) = self.dirs.insert(wd, (path.clone(), sealed))
+            && old != path
+            && self.wds.get(&old) == Some(&wd)
+        {
+            self.wds.remove(&old);
+        }
+        self.wds.insert(path, wd);
+    }
+
+    /// Watch `path` alone, without descending into it.
+    fn add_one(&mut self, path: &[u8]) {
+        if self.wds.contains_key(path) || self.dirs.len() >= self.budget {
+            return;
+        }
+        let Ok(c) = CString::new(path) else { return };
+        let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), c.as_ptr(), MASK) };
+        if wd >= 0 {
+            self.record(path.to_vec(), wd, false);
+        } else if std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOSPC) {
+            self.report_limit(true, false);
+        }
+    }
+
+    /// Watch `root` and the folders below it, breadth-first (visible folders
+    /// before hidden ones at each depth), stopping at `self.budget`.
     fn add_tree(&mut self, root: &[u8]) {
-        let v = Visit { fd: self.fd.as_raw_fd(), churn: &self.churn, found: Mutex::new(Vec::new()), full: AtomicBool::new(false) };
-        pool().scope(|s| visit(s, root.to_vec(), &v));
-        for (path, wd, sealed) in v.found.into_inner().unwrap() {
-            self.wds.insert(path.clone(), wd);
-            self.dirs.insert(wd, (path, sealed));
-        }
-        if v.full.into_inner() {
-            let limit = std::fs::read_to_string("/proc/sys/fs/inotify/max_user_watches").unwrap_or_default();
-            let e = format!(
-                "inotify's watch limit (fs.inotify.max_user_watches = {}) is reached: {} folders are watched, and changes in the others show only after a restart",
-                limit.trim(),
-                self.dirs.len()
-            );
-            let mut err = ERROR.lock().unwrap();
-            if err.is_none() {
-                log(&e);
+        let mut frontier = vec![root.to_vec()];
+        let mut capped = false;
+        let enospc = AtomicBool::new(false);
+        while !frontier.is_empty() {
+            frontier.retain(|p| !self.wds.contains_key(p) && !walk::blocked(p));
+            if frontier.is_empty() {
+                break;
             }
-            *err = Some(e);
+            let remaining = self.budget.saturating_sub(self.dirs.len());
+            if remaining == 0 {
+                capped = true;
+                break;
+            }
+            if frontier.len() > 1 {
+                frontier.sort_by(|a, b| (under_hidden(a, root), a.as_slice()).cmp(&(under_hidden(b, root), b.as_slice())));
+            }
+            if frontier.len() > remaining {
+                frontier.truncate(remaining);
+                capped = true;
+            }
+            let fd = self.fd.as_raw_fd();
+            let seal = &self.seal;
+            let results: Vec<_> = if frontier.len() == 1 {
+                frontier.into_iter().filter_map(|p| watch_one(fd, p, seal, &enospc)).collect()
+            } else {
+                pool().install(|| frontier.into_par_iter().filter_map(|p| watch_one(fd, p, seal, &enospc)).collect())
+            };
+            let mut next = Vec::new();
+            for item in results {
+                self.record(item.path, item.wd, item.sealed);
+                next.extend(item.children);
+            }
+            if enospc.load(Ordering::Relaxed) {
+                break;
+            }
+            frontier = next;
         }
+        self.report_limit(enospc.into_inner(), capped);
+    }
+
+    fn report_limit(&self, enospc: bool, capped: bool) {
+        if !enospc && !capped {
+            return;
+        }
+        let limit = read_watch_limit().map_or_else(|| "unknown".to_string(), |n| n.to_string());
+        let e = if enospc {
+            format!(
+                "inotify's watch limit (fs.inotify.max_user_watches = {limit}) is reached: {} folders are watched, and changes in the others show only after a restart",
+                self.dirs.len()
+            )
+        } else {
+            format!(
+                "inotify watch budget ({} of fs.inotify.max_user_watches = {limit}) is reached: {} folders are watched, and changes in the others show only after a restart",
+                self.budget,
+                self.dirs.len()
+            )
+        };
+        let mut err = ERROR.lock().unwrap();
+        if err.is_none() {
+            log(&e);
+        }
+        *err = Some(e);
     }
 
     /// Stop watching `path` and the folders below it.
@@ -777,5 +950,75 @@ mod tests {
     fn ids_grow() {
         let a = current_id();
         assert!(next_id() > a);
+    }
+
+    #[test]
+    fn watch_budget_leaves_headroom() {
+        assert_eq!(watch_budget(Some(65_536)), 8_192);
+        assert_eq!(watch_budget(Some(8_192)), 1_024);
+        assert_eq!(watch_budget(Some(131_072)), 16_384);
+        assert_eq!(watch_budget(Some(524_288)), MAX_WATCHES);
+        assert_eq!(watch_budget(Some(0)), 0);
+        assert_eq!(watch_budget(Some(4)), 1);
+        assert_eq!(watch_budget(None), FALLBACK_WATCHES);
+    }
+
+    /// Sealing stops descent into app stores, toolchains, caches and
+    /// `.git/objects`, while keeping Trash's `files`/`info` and `.git` itself
+    /// watched.
+    #[test]
+    fn seal_rules() {
+        let s = Seal::build(b"/home/u");
+        assert!(!s.seals(b"/home/u/.local/share"));
+        assert!(s.seals(b"/home/u/.local/share/Steam"));
+        assert!(s.seals(b"/home/u/.local/share/containers"));
+        assert!(!s.seals(b"/home/u/.local/share/Trash"));
+        assert!(s.seals(b"/home/u/.local/share/Trash/files"));
+        assert!(s.seals(b"/home/u/.local/share/Trash/info"));
+        assert!(!s.seals(b"/home/u/Work/proj/.git"));
+        assert!(!s.seals(b"/home/u/Work/proj/.git/refs"));
+        assert!(s.seals(b"/home/u/Work/proj/.git/objects"));
+        assert!(s.seals(b"/home/u/Work/proj/node_modules"));
+        assert!(s.seals(b"/home/u/Work/proj/.venv"));
+        assert!(s.seals(b"/home/u/snap/firefox"));
+        assert!(s.seals(b"/home/u/.var/app"));
+        assert!(!s.seals(b"/home/u/Documents/notes"));
+    }
+
+    /// A tight budget stops at the cap, watches shallow visible folders before
+    /// deep or hidden ones, and holds the cap as new folders are created.
+    #[test]
+    fn budget_caps_breadth_first_and_dynamically() {
+        let root = scratch("budget", &["a/d1/d2/d3", "b", ".dot/sub"]);
+        let r = root.as_os_str().as_encoded_bytes();
+        let p = |s: &str| [r, b"/", s.as_bytes()].concat();
+
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC)) };
+        let mut w = Watches { fd, dirs: HashMap::new(), wds: BTreeMap::new(), seal: Seal::build(r), budget: 3 };
+        w.add_tree(r);
+        // Budget of 3 watches: root, then visible depth-1 folders "a" and "b",
+        // leaving ".dot" and "a/d1/..." unwatched rather than exhausting the
+        // budget down "a/d1/d2/d3".
+        assert_eq!(w.dirs.len(), 3);
+        assert!(w.wds.contains_key(r));
+        assert!(w.wds.contains_key(&p("a")));
+        assert!(w.wds.contains_key(&p("b")));
+        assert!(!w.wds.contains_key(&p(".dot")));
+        assert!(!w.wds.contains_key(&p("a/d1")));
+
+        // Creating a new folder while at the cap must not grow past budget.
+        std::fs::create_dir(root.join("b/extra")).unwrap();
+        w.add_tree(&p("b/extra"));
+        assert_eq!(w.dirs.len(), 3);
+        assert!(!w.wds.contains_key(&p("b/extra")));
+
+        // Dropping a watched folder frees a slot that a new folder can use.
+        w.drop_tree(&p("a"));
+        assert_eq!(w.dirs.len(), 2);
+        w.add_tree(&p("b/extra"));
+        assert_eq!(w.dirs.len(), 3);
+        assert!(w.wds.contains_key(&p("b/extra")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
