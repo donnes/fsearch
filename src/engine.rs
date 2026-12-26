@@ -1507,16 +1507,12 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
             let live = g.as_mut().unwrap();
             live.event_id = advance(live.event_id, seen_max, pace.floor().min(lazy.floor()), gap.map(|(from, _)| from));
         }
-        // Watch from now and relist what changed since the save instead.
+        let replay = gap.filter(|(_, at)| at.elapsed() >= replay_delay(replays)).map(|(from, _)| from);
         if let Some(flags) = save_replay_dropped
             && relist_in(last_relist, Instant::now()).is_none()
         {
-            shared.watch(fsevents::current_id());
-            relist_changed(shared, "events dropped replaying since the save", flags);
-            (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
-        }
-        let replay = gap.filter(|(_, at)| at.elapsed() >= replay_delay(replays)).map(|(from, _)| from);
-        if rebuild || (replay.is_some() && replays >= 3) && relist_due.is_none() {
+            relist_due = Some(("events dropped replaying since the save", flags));
+        } else if rebuild || (replay.is_some() && replays >= 3) && relist_due.is_none() {
             let why = match root_flags {
                 f if f & KERNEL_DROPPED != 0 => "kernel dropped events",
                 0 => "events dropped again while replaying",
@@ -1529,6 +1525,12 @@ fn apply_loop(shared: &Arc<Shared>, rx: Receiver<Vec<fsevents::Event>>) {
         }
         if let Some((why, flags)) = relist_due {
             if relist_in(last_relist, Instant::now()).is_none() {
+                // The relist covers all that a replay still owes. Left
+                // running, the replay's next drop would start it over from
+                // the same old event, with more history behind it each time.
+                if shared.replaying.load(Ordering::Relaxed) {
+                    shared.watch(fsevents::current_id());
+                }
                 relist_changed(shared, why, flags);
                 (gap, replays, relist_due, last_relist) = (None, 0, None, Some(Instant::now()));
             }
@@ -1920,6 +1922,34 @@ mod tests {
         assert!(done, "a save replay that dropped twice didn't relist");
         assert_eq!(s.streams.load(Ordering::Relaxed), 2, "the stream still replays the history since the save");
     }
+
+    /// A relist covers all that a replay still owes, so it ends the replay:
+    /// left running, its next drop starts it over from the same old event,
+    /// with more history behind it each time, and every few replays relist
+    /// the whole disk again.
+    #[test]
+    fn a_relist_ends_the_replay() {
+        let d = std::env::temp_dir().canonicalize().unwrap().join(format!("fsearch-relist-replay-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // With a `synced_at` far ahead, the relist finds nothing changed.
+        let old = fsevents::current_id();
+        let (s, rx) = owner(&d, Index::build(vec![Listing::default()], old, u32::MAX, b"/h"));
+        s.since.store(old, Ordering::Relaxed);
+        s.replaying.store(true, Ordering::Relaxed);
+        let looping = s.clone();
+        std::thread::spawn(move || apply_loop(&looping, rx));
+        s.wake.send(vec![fsevents::Event { path: b"/".to_vec(), flags: MUST_SCAN_SUBDIRS | KERNEL_DROPPED, id: old + 1, stream: 0 }]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
+        while s.live.read().unwrap().as_ref().unwrap().synced_at == u32::MAX && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let relisted = s.live.read().unwrap().as_ref().unwrap().synced_at != u32::MAX;
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(relisted, "the drop didn't relist");
+        assert_eq!(s.streams.load(Ordering::Relaxed), 1, "the replay from before the relist still runs");
+    }
+
     /// The folders above `path`, as listings of an index that holds nothing
     /// else.
     fn above(path: &Path) -> Vec<Listing> {
